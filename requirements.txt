@@ -22,3 +22,9 @@ chardet
 # openvino2tensorflow
 # tensorflow
 # tensorflow_datasets
+
+# Video tracking inference (optional, separate Conda environment: torchreid-video)
+# Tested on Linux with Python 3.10.22, torch 2.5.1, torchvision 0.20.1+cu124, CUDA 12.4
+# Base: numpy 1.23.5, scipy 1.13.1, opencv-python 4.10.0.84, PyYAML 6.0.3
+# Additional wheels (PyAV, ultralytics, pandas, etc.): tools/video_tracking/requirements.txt
+# See README.rst for Conda setup, YOLOv5 source and model paths.
