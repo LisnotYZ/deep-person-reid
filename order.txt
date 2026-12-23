@@ -1,0 +1,67 @@
+# OSNet x1.0 / Market1501（Linux Bash）
+# 先执行环境和路径设置，再按需选用下面的命令。
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate torchreid
+cd /media/xie/5b358c73-a12c-4eed-8230-44dc0e6f4b71/home/reid/deep-person-reid
+export CUDA_VISIBLE_DEVICES=0
+
+DATA=/path/to/datasets    # 改为 market1501 的上级目录
+CFG=configs/im_osnet_x1_0_softmax_256x128_amsgrad_cosine.yaml
+LOG=log/osnet_x1_0_market1501_softmax_cosinelr
+CKPT="$LOG/model/model.pth.tar-250"
+
+# 训练 250 轮，每 10 轮评估并保存权重
+python scripts/main.py --config-file "$CFG" --root "$DATA" test.eval_freq 10
+
+# 断点续训（以第 100 轮为例）
+RESUME="$LOG/model/model.pth.tar-100"
+test -f "$RESUME" && python scripts/main.py --config-file "$CFG" --root "$DATA" model.resume "$RESUME" test.eval_freq 10
+
+# 评估 Rank-1 和 mAP
+test -f "$CKPT" && python scripts/main.py --config-file "$CFG" --root "$DATA" model.pretrained False model.load_weights "$CKPT" test.evaluate True
+
+# 图片推理。将 a.jpg、b.jpg 换成两张行人裁剪图，余弦相似度越高表示特征越接近。
+test -f "$CKPT" && python - "$CKPT" a.jpg b.jpg <<'PY'
+import sys
+from torch.nn.functional import cosine_similarity
+from torchreid.utils import FeatureExtractor
+extract = FeatureExtractor(model_name='osnet_x1_0', model_path=sys.argv[1], device='cuda', verbose=False)
+a, b = extract(sys.argv[2:])
+print(cosine_similarity(a, b, dim=0).item())
+PY
+
+# 查看训练曲线
+tensorboard --logdir "$LOG"
+
+# YOLOv5 + OSNet x0.25 MSMT17 多人跟踪验证（Linux Bash）
+cd /media/xie/5b358c73-a12c-4eed-8230-44dc0e6f4b71/home/reid/deep-person-reid
+source ~/miniconda3/etc/profile.d/conda.sh
+# 仅首次创建环境时执行以下三行，克隆训练环境后补齐视频依赖。
+# conda create -n torchreid-video --clone torchreid
+# conda run -n torchreid-video python -m pip install --only-binary=:all: --no-deps -r tools/video_tracking/requirements.txt
+# conda run -n torchreid-video python -m pip check
+conda activate torchreid-video
+python tools/video_tracking/main.py \
+    --input input.mp4 \
+    --output output.mp4 \
+    --device cuda:0
+
+# --input 可用 MP4、AVI、MOV、MKV、WebM 等，PyAV 读取首路视频。
+# --output 为 H.264 MP4，无音频。成功后覆盖同名输出，输入输出须不同。
+# --device 可指定 cuda:0、cuda:1 或 cpu，GPU 编号受 CUDA_VISIBLE_DEVICES 影响。
+# --config 默认 tools/video_tracking/config.yaml，可指定另一个 YAML。
+# source 和 weights 按工程根目录解析。仅加载可信 YOLOv5 源码和 .pt 权重。
+# detection.source 指向 ../../yolov/yolov5。best.pt 对应 head=0、person=1。
+# input_size=640 等比缩放补边，confidence=0.35，nms_iou=0.45，person_class=1。
+# tracking.max_targets=5，卡尔曼预测和匈牙利匹配使用 match_iou=0.30。
+# 已有目标优先，空位按置信度补入。lost_timeout=5.0 从最后可见视频时间起算（秒）。
+# 黄色 ID? 表示待确认。匹配失败会清零计数，连续 confirm_frames=3 帧可靠后恢复数字。
+# reid.input_height=256、input_width=128、feature_dim=512 与 OSNet 权重对应。
+# extract_interval=10 从上次提取起算。新目标、框交叠、IoU 多候选、遮挡结束及待确认帧立即复核。
+# 每帧合并一次 OSNet 推理。持续交叠会逐帧提取，包含与未入选人体框的交叠。
+# similarity_threshold=0.65 用于同轨复核，recovery_threshold=0.75 用于跨轨或找回。
+# 最佳余弦相似度需比其他候选至少高 similarity_margin=0.10，框和 ID 双向检查。
+# 交集面积/较小框面积 >= occlusion_threshold=0.40 时冻结历史特征。
+# 仅可靠且无遮挡时初始化或更新，ema_alpha=0.90 为旧特征权重，更新前后 L2 归一化。
+# 运行不依赖 GPU 和权重的跟踪逻辑及编解码回归测试
+python -m unittest discover -s tools/video_tracking -v

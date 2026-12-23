@@ -91,6 +91,33 @@ Another way to install is to run everything inside docker container:
 - build: ``make build-image``
 - run: ``make run``
 
+Video tracking inference (optional)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The YOLOv5 + OSNet tracker was tested on Linux with Python 3.10.22,
+PyTorch 2.5.1, torchvision 0.20.1+cu124 and CUDA 12.4. Use this Python
+3.10 environment for tracking instead of the older Python 3.7 example above.
+GPU inference requires a compatible NVIDIA driver. CPU inference is available
+with ``--device cpu``.
+
+On the configured host, run ``conda activate torchreid-video``.
+To create the environment once from an existing working ``torchreid``
+environment with the versions above, run these commands from the repository root:
+
+.. code-block:: bash
+
+    conda create -n torchreid-video --clone torchreid
+    conda activate torchreid-video
+    python -m pip install --only-binary=:all: --no-deps -r tools/video_tracking/requirements.txt
+    python -m pip check
+
+The additional wheels include PyAV with FFmpeg and libx264 for H.264 output.
+The default configuration expects a YOLOv5 source checkout at
+``../../yolov/yolov5``, ``model/best.pt`` and the OSNet x0.25 MSMT17
+checkpoint under ``model/``. Paths in `config.yaml <tools/video_tracking/config.yaml>`_
+are relative to the repository root. See the
+`tracking guide <tools/video_tracking/README.md>`_ for usage and tests.
+
 Get started: 30 seconds to Torchreid
 -------------------------------------
 1. Import ``torchreid``
