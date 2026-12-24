@@ -1,0 +1,6 @@
+# 使用 Windows 当前用户的 SSH 密钥和 known_hosts。
+host: xie@10.1.1.10
+project: /media/xie/5b358c73-a12c-4eed-8230-44dc0e6f4b71/home/reid/deep-person-reid
+python: /home/xie/miniconda3/envs/torchreid-video/bin/python
+device: cuda:0
+jpeg_quality: 90
