@@ -141,3 +141,7 @@ model-zoo/
 debug*
 
 *.mp4
+
+# Track the portable Windows distribution, including runtime modules.
+!/dist/
+!/dist/**
