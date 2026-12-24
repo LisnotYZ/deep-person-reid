@@ -1,5 +1,5 @@
 """Frame-level association. Detections are [x1, y1, x2, y2, confidence]."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -55,6 +55,8 @@ class Track:
     streak: int = 0
     provisional: np.ndarray = None
     color_index: int = None
+    uncertain_since: float = None
+    rebuild_features: list = field(default_factory=list)
 
 
 class Tracker:
@@ -139,6 +141,35 @@ class Tracker:
             alpha = self.reid['ema_alpha']
             t.history = normalize(alpha * t.history + (1 - alpha) * feature)
 
+    def _try_rebuild(self, t, now, feature, rivals):
+        # Only a mismatch with every known identity can be a new view.
+        threshold = self.reid['similarity_threshold']
+        samples = t.rebuild_features
+        if (feature @ t.history >= threshold or
+                any(feature @ other >= threshold for other in rivals)):
+            samples.clear()
+            return
+
+        count = self.cfg['rebuild_confirm_frames']
+        samples.append(feature.copy())
+        del samples[:-count]
+        if (len(samples) < count or
+                now - t.uncertain_since < self.cfg['uncertain_timeout']):
+            return
+
+        # Check every pair, since adjacent frames alone allow gradual drift.
+        window = np.stack(samples)
+        pairs = np.triu_indices(count, 1)
+        if np.any((window @ window.T)[pairs] < self.reid['rebuild_similarity']):
+            return
+        history = normalize(window.mean(axis=0))
+        if any(history @ other >= threshold for other in rivals):
+            return
+        t.history = history
+        t.uncertain = False
+        t.uncertain_since = None
+        samples.clear()
+
     def step(self, detections, now, extract):
         """Return (box, track) pairs. now is presentation time in seconds."""
         self.frame += 1
@@ -181,12 +212,18 @@ class Tracker:
                 self.next_id += 1
             used.add(assigned[j])
 
+        # Compare against the same pre-update histories for every box.
+        histories = {t: t.history for t in self.active + self.lost
+                     if t.history is not None}
         previous = set(self.active)
         self.lost = [
             t for t in self.lost + self.active
             if t not in used and t.history is not None
             and now - t.seen <= self.cfg['lost_timeout']
         ]
+        for t in previous - used:
+            t.uncertain_since = None
+            t.rebuild_features.clear()
         self.active = []
         for j in selected:
             t = assigned[j]
@@ -199,5 +236,17 @@ class Tracker:
             t.occluded = cover[j] >= self.reid['occlusion_threshold']
             if j in current:
                 self._update(t, current[j], j in doubtful)
+                continuous = t is guesses[j]
+                if not t.uncertain or not continuous:
+                    t.uncertain_since = None
+                if t.uncertain and t.uncertain_since is None:
+                    t.uncertain_since = now
+                if (j in doubtful and continuous and t.history is not None
+                        and not ambiguous[j] and not t.occluded):
+                    rivals = [h for other, h in histories.items() if other is not t]
+                    rivals.extend(f for k, f in current.items() if k != j)
+                    self._try_rebuild(t, now, current[j], rivals)
+                else:
+                    t.rebuild_features.clear()
             self.active.append(t)
         return [(boxes[j], assigned[j]) for j in selected]

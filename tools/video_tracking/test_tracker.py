@@ -78,6 +78,81 @@ class TrackingTests(unittest.TestCase):
         self.assertFalse(t.uncertain)
         self.assertGreater(t.history[1], 0)
 
+    def test_timeout_rebuild_keeps_id_and_normalizes_recent_mean(self):
+        self.tracker.reid['extract_interval'] = 1
+        t, = self.step([box(0)], A, at=0)
+        for at in [1, 1.2, 1.4, 1.6, 1.8, 2.99]:
+            self.step([box(0)], B, at=at)
+            self.assertTrue(t.uncertain)
+            np.testing.assert_array_equal(t.history, A)
+        view = .96 * B + .28 * C
+        found, = self.step([box(0)], view, at=3)
+        self.assertIs(found, t)
+        self.assertFalse(t.uncertain)
+        expected = 4 * B + view
+        np.testing.assert_allclose(t.history, expected / np.linalg.norm(expected))
+        self.assertFalse(t.rebuild_features)
+
+    def test_rebuild_checks_all_pairs_and_frame_count(self):
+        self.tracker.reid['extract_interval'] = 1
+        self.tracker.cfg.update(uncertain_timeout=.1, rebuild_confirm_frames=3)
+        self.tracker.reid['rebuild_similarity'] = .95
+        t, = self.step([box(0)], A)
+        # Each adjacent pair passes, but the endpoints disagree.
+        for at, feature in [(1, .96 * B + .28 * C), (2, B),
+                            (3, .96 * B - .28 * C)]:
+            self.step([box(0)], feature, at=at)
+            self.assertTrue(t.uncertain)
+        self.step([box(0)], B)
+        self.assertFalse(t.uncertain)
+
+    def test_occlusion_breaks_rebuild_window(self):
+        self.tracker.reid['extract_interval'] = 1
+        t, = self.step([box(0)], A)
+        for at in [1, 1.5, 2, 2.5]:
+            self.step([box(0)], B, at=at)
+        self.step([box(0), box(60)], B, C, at=3)
+        self.assertTrue(t.occluded)
+        for i in range(5):
+            self.step([box(0)], B)
+            self.assertEqual(t.uncertain, i < 4)
+
+    def test_iou_ambiguity_blocks_rebuild_without_occlusion(self):
+        self.tracker.reid['extract_interval'] = 1
+        self.tracker.cfg.update(uncertain_timeout=0, rebuild_confirm_frames=1)
+        self.tracker.reid['occlusion_threshold'] = .9
+        t, _ = self.step([box(0), box(50)], A, C)
+        self.step([box(0), box(50)], B, C)
+        self.assertFalse(t.occluded)
+        self.assertTrue(t.uncertain)
+        np.testing.assert_array_equal(t.history, A)
+
+    def test_active_and_lost_competitors_block_rebuild(self):
+        self.tracker.reid['extract_interval'] = 1
+        boxes = [box(0), box(200)]
+        t, _ = self.step(boxes, A, C)
+        # Above normal similarity, below the cross-ID recovery threshold.
+        rival = .7 * C + np.sqrt(.51) * B
+        for at in range(1, 5):
+            self.step(boxes, rival, C, at=at)
+        for at in range(5, 10):
+            self.step([box(0)], rival, at=at)
+            self.assertTrue(t.uncertain)
+            np.testing.assert_array_equal(t.history, A)
+        for i in range(5):
+            self.step([box(0)], rival)
+            self.assertEqual(t.uncertain, i < 4)
+
+    def test_simultaneous_matching_new_views_are_not_published(self):
+        self.tracker.reid['extract_interval'] = 1
+        boxes = [box(0), box(200)]
+        a, b = self.step(boxes, A, C)
+        for at in range(1, 7):
+            self.step(boxes, B, B, at=at)
+        self.assertTrue(a.uncertain and b.uncertain)
+        np.testing.assert_array_equal(a.history, A)
+        np.testing.assert_array_equal(b.history, C)
+
     def test_crossing_and_margin(self):
         a, b = self.step([box(0), box(120)], A, B)
         mixed = A + B

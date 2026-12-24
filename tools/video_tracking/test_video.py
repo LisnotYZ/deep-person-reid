@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import av
 import numpy as np
 
-from main import DEFAULT, run, transcode
+from main import DEFAULT, read_config, run, transcode
 
 
 class VideoTests(unittest.TestCase):
@@ -16,6 +16,20 @@ class VideoTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_rebuild_config_validation(self):
+        path = self.root / 'config.yaml'
+        for key, bad in [('uncertain_timeout', '-1'),
+                         ('rebuild_confirm_frames', '0'),
+                         ('rebuild_similarity', '1.1')]:
+            with self.subTest(key=key):
+                lines = DEFAULT.read_text().splitlines()
+                path.write_text('\n'.join(
+                    f'  {key}: {bad}' if line.strip().startswith(key + ':')
+                    else line for line in lines
+                ))
+                with self.assertRaisesRegex(ValueError, key):
+                    read_config(path)
 
     def test_round_trips(self):
         for ext, codec in [('mp4', 'libx264'), ('avi', 'mjpeg'),
