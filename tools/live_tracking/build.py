@@ -49,11 +49,6 @@ def build():
                 '--exclude-module', 'setuptools',
                 '--icon', str(icon), '--specpath', tmp, '--workpath', tmp,
                 '--distpath', str(DEST.parent), '--log-level', 'WARN']
-        for name in ('worker.py', 'protocol.py'):
-            args += ['--add-data', f'{HERE / name};remote']
-        offline = HERE.parent / 'video_tracking'
-        for name in ('inference.py', 'tracker.py', 'main.py', 'config.yaml'):
-            args += ['--add-data', f'{offline / name};remote']
         subprocess.run(args + [str(HERE / 'viewer.py')], cwd=ROOT, check=True)
     shutil.copy2(HERE / 'config.yaml', DEST)
     shutil.copy2(HERE / 'README.md', DEST / '使用说明.md')

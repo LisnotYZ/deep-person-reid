@@ -33,7 +33,15 @@
 `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes xie@10.1.1.10 nvidia-smi`。
 若校验失败，先核对主机身份和当前账户的 SSH 配置。请仅连接可信主机和使用可信权重。
 
-Linux 端需保留工程的 `model/` 权重、相对工程目录的 `../../yolov/yolov5` 源码及现有视频推理环境。客户端每次连接自动发送少量推理源码和跟踪配置至临时目录，不要求运行常驻服务。不要单独复制 EXE 或删除 `_internal`。
+Linux 端需保留工程的 `model/` 权重、相对工程目录的 `../../yolov/yolov5` 源码及现有视频推理环境。不要单独复制 EXE 或删除 `_internal`。
+
+## 更新推理算法
+
+上位机每次开始运行都通过 SSH 在 `project` 下启动 `tools/live_tracking/worker.py`，不上传代码，也不需要常驻服务。首次部署或更换主机时，确保该入口和同目录的 `protocol.py` 已同步到 Linux 工程。
+
+在 Linux 工程的 `tools/video_tracking/` 更新 `tracker.py`、`inference.py`、`config.yaml` 或替换模型权重后，点击「停止」再点击「开始运行」即可生效，无需重新打包。「重置 ID」只清空跟踪历史。仅修改 Windows 工作树不会同步到 Linux。
+
+实时入口复用 `main.py` 的配置加载函数，直接调用 `Models.detect/extract` 和 `Tracker.step`。如果调整这些接口，请一并适配 Linux 端的 `worker.py`。仅修改离线视频处理循环不会改变实时流程。修改通信协议时需保持两端兼容。
 
 ## 从当前工作树构建
 
@@ -47,4 +55,4 @@ python -m venv .venv
 
 开发运行使用 `.\.venv\Scripts\python.exe tools/live_tracking/viewer.py`。单元测试使用
 `.\.venv\Scripts\python.exe -m unittest discover -s tools/live_tracking -v`。
-打包时自动包含当前工作树的 `tools/video_tracking/config.yaml` 和相应推理、跟踪代码。调整算法后需重新构建。
+Windows 便携包只包含客户端、运行依赖、连接配置和说明。修改客户端代码后再构建。

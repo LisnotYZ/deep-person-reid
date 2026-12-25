@@ -2,7 +2,7 @@
 import io
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+import shlex
 
 import cv2
 import numpy as np
@@ -10,7 +10,7 @@ from PySide6.QtGui import QColor, QImage
 
 from camera import RateLimit
 from protocol import HEADER, MAX_IMAGE, receive, send
-from transport import Frames, encode, package, load_config
+from transport import Frames, connect, encode, load_config
 
 
 class ProtocolTests(unittest.TestCase):
@@ -32,12 +32,16 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             receive(io.BytesIO(HEADER.pack(2, MAX_IMAGE + 1)))
 
-    def test_payload_only_contains_runtime_sources(self):
-        with ZipFile(io.BytesIO(package())) as archive:
-            self.assertEqual(set(archive.namelist()), {
-                'worker.py', 'protocol.py', 'main.py', 'config.yaml',
-                'tracker.py', 'inference.py'})
-            self.assertIsNone(archive.testzip())
+    @patch('transport.subprocess.Popen')
+    def test_launch_remote_worker_without_upload(self, popen):
+        cfg = dict(load_config(), project='/home/demo/test project')
+        self.assertIs(connect(cfg), popen.return_value)
+        command = popen.call_args.args[0][-1]
+        self.assertEqual(shlex.split(command), [
+            'cd', cfg['project'], '&&', 'exec', 'env',
+            'YOLOv5_AUTOINSTALL=false', cfg['python'], '-B',
+            'tools/live_tracking/worker.py', cfg['device']])
+        popen.return_value.stdin.write.assert_not_called()
 
     def test_config_validation(self):
         for key, invalid in [('jpeg_quality', 0), ('host', '-V'),

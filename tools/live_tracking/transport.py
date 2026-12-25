@@ -1,11 +1,9 @@
 """One SSH process per session, with bounded asynchronous frame delivery."""
-import io
 import re
 import shlex
 import subprocess
 import sys
 import threading
-import zipfile
 from collections import deque
 from pathlib import Path
 
@@ -21,26 +19,6 @@ HERE = Path(__file__).resolve().parent
 FROZEN = getattr(sys, 'frozen', False)
 APP_DIR = Path(sys.executable).parent if FROZEN else HERE
 
-# Reserve stdout exclusively for protocol data, including during model imports.
-BOOT = """
-import io, sys, tempfile, zipfile, signal
-output, sys.stdout = sys.stdout.buffer, sys.stderr
-signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
-with tempfile.TemporaryDirectory(prefix='reid-live-') as folder:
-    size = int.from_bytes(sys.stdin.buffer.read(4), 'big')
-    if not 0 < size < 1048576:
-        raise ValueError('invalid package size')
-    with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read(size))) as archive:
-        archive.extractall(folder)
-    sys.path.insert(0, folder)
-    from worker import serve
-    try:
-        serve(output, sys.argv[1])
-    except (EOFError, BrokenPipeError):
-        pass
-"""
-
-
 def load_config():
     cfg = yaml.safe_load((APP_DIR / 'config.yaml').read_text(encoding='utf8'))
     if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.@-]*', cfg['host']):
@@ -55,29 +33,17 @@ def load_config():
     return cfg
 
 
-def package():
-    live = HERE / 'remote' if FROZEN else HERE
-    offline = live if FROZEN else HERE.parent / 'video_tracking'
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for name in ('worker.py', 'protocol.py'):
-            archive.write(live / name, name)
-        for name in ('main.py', 'inference.py', 'tracker.py', 'config.yaml'):
-            archive.write(offline / name, name)
-    return buf.getvalue()
-
-
 def connect(cfg):
-    payload = package()
     command = ('cd ' + shlex.quote(cfg['project']) +
                ' && exec env YOLOv5_AUTOINSTALL=false ' +
-               shlex.join([cfg['python'], '-B', '-c', BOOT, cfg['device']]))
+               shlex.join([cfg['python'], '-B', 'tools/live_tracking/worker.py',
+                           cfg['device']]))
     return subprocess.Popen(
         ['ssh.exe', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
          '-o', 'StrictHostKeyChecking=yes', '-o', 'ServerAliveInterval=3',
          '-o', 'ServerAliveCountMax=2', cfg['host'], command],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        creationflags=subprocess.CREATE_NO_WINDOW), payload
+        creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def encode(image, quality):
@@ -187,14 +153,12 @@ class Link(QObject):
         self.errors = deque(maxlen=6)
         sender = reader = None
         try:
-            self.process, payload = connect(self.cfg)
+            self.process = connect(self.cfg)
             p = self.process
             if self.stopped:
                 return
             reader = threading.Thread(target=self.drain, daemon=True)
             reader.start()
-            p.stdin.write(len(payload).to_bytes(4, 'big') + payload)
-            p.stdin.flush()
             hello, _ = receive(p.stdout)
             if hello['type'] != 'ready':
                 raise ValueError('未收到 GPU 就绪消息')

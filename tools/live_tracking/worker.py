@@ -1,4 +1,4 @@
-"""Runs on Linux inside a temporary directory, with project root as cwd."""
+"""Linux SSH entry point. Load the algorithm from the adjacent checkout."""
 import sys
 import time
 from pathlib import Path
@@ -11,12 +11,11 @@ def serve(output, device):
     import numpy as np
     import torch
 
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'video_tracking'))
     import inference
     from main import read_config, DEFAULT
     from tracker import Tracker
 
-    # Sources come from the client. Resolve weights and libraries on host.
-    inference.ROOT = Path.cwd()
     config = read_config(DEFAULT)
     models = inference.Models(config, device)
     cv2.setNumThreads(3)
@@ -59,3 +58,12 @@ def serve(output, device):
             send(output, dict(type='result', session=session, seq=meta['seq'],
                               tracks=tracks, model_ms=1000 * (end - start),
                               detect_ms=1000 * (detected - start)))
+
+
+if __name__ == '__main__':
+    # Library diagnostics must never be mixed into the binary protocol.
+    output, sys.stdout = sys.stdout.buffer, sys.stderr
+    try:
+        serve(output, sys.argv[1])
+    except (EOFError, BrokenPipeError):
+        pass
