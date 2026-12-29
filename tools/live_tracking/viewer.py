@@ -1,4 +1,4 @@
-"""Windows camera viewer for the existing YOLOv5 + OSNet pipeline."""
+"""Windows camera viewer for local OpenVINO tracking."""
 import sys
 import time
 from collections import deque
@@ -43,7 +43,6 @@ class Viewer(QWidget):
         self.camera = self.link = None
         self.online = False
         self.retries = 0
-        self.gpu = ''
         self.retired = []
         self.layout_main = QVBoxLayout(self)
         self.layout_main.setContentsMargins(18, 14, 18, 14)
@@ -52,8 +51,8 @@ class Viewer(QWidget):
         title.setObjectName('title')
         self.state = QLabel('●  待机')
         self.state.setObjectName('state')
-        self.row(title, None, QLabel(cfg['host'] + '   ·   ' + cfg['device']),
-                 self.state)
+        self.device_info = QLabel('本地 OpenVINO · ' + cfg['device'])
+        self.row(title, None, self.device_info, self.state)
         self.sources = QComboBox()
         self.sources.setMinimumWidth(220)
         self.sources.setSizeAdjustPolicy(
@@ -72,8 +71,10 @@ class Viewer(QWidget):
         self.size_label = QLabel('尚未采集')
         self.occ = QCheckBox('显示遮挡 OCC')
         self.reid = QCheckBox('显示特征提取 ReID')
-        self.row(self.size_label, QLabel(f"JPEG  {cfg['jpeg_quality']}"), None,
-                 self.occ, self.reid)
+        frame_format = ('原始 BGR' if cfg['frame_format'] == 'raw'
+                        else f"JPEG  {cfg['jpeg_quality']}")
+        self.row(self.size_label, QLabel(frame_format), None, self.occ,
+                 self.reid)
         self.stats = QLabel()
         self.stats.setWordWrap(True)
         self.stats.setObjectName('stats')
@@ -90,7 +91,7 @@ class Viewer(QWidget):
         self.media.videoInputsChanged.connect(self.hotplug)
         self.retry = QTimer(self)
         self.retry.setSingleShot(True)
-        self.retry.timeout.connect(self.connect_gpu)
+        self.retry.timeout.connect(self.start_worker)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(1000)
@@ -176,30 +177,37 @@ class Viewer(QWidget):
         self.last_capture = time.perf_counter()
         self.camera.camera.start()
         if self.camera:
-            self.connect_gpu()
+            self.start_worker()
 
-    def connect_gpu(self):
+    def start_worker(self):
         self.clear_stats()
         self.connect_time = time.perf_counter()
-        self.state.setText('●  正在连接')
-        self.canvas.clear('正在连接 Linux 并加载跟踪模型…')
+        self.state.setText('●  加载模型')
+        self.device_info.setText('本地 OpenVINO · ' + self.cfg['device'])
+        self.canvas.clear('正在启动本地 OpenVINO 并预热跟踪模型…')
         self.link = Link(self.cfg)
         self.link.ready.connect(self.connected)
+        self.link.device_changed.connect(self.update_device)
         self.link.failed.connect(self.disconnected)
         self.link.received.connect(self.result)
         self.link.thread.start()
 
     @Slot(str)
-    def connected(self, gpu):
+    def connected(self, device):
         if not self.link or self.sender() is not self.link:
             return
-        self.gpu = gpu
-        self.state.setText('●  ' + gpu + '  已连接')
+        self.update_device(device)
+        self.state.setText('●  推理就绪')
         self.online = True
         self.clear_stats()
         self.last_result = time.perf_counter()
         self.canvas.clear('等待第一帧推理结果…')
         self.controls()
+
+    @Slot(str)
+    def update_device(self, device):
+        if self.link and self.sender() is self.link:
+            self.device_info.setText('本地 OpenVINO · ' + device)
 
     def retire(self):
         if self.link:
@@ -220,11 +228,11 @@ class Viewer(QWidget):
         self.retries += 1
         if self.retries > 3:
             self.stop()
-            self.state.setText('●  连接失败')
-            self.canvas.clear('请检查 SSH 登录、网络和 GPU 后重新开始\n' + message)
+            self.state.setText('●  推理启动失败')
+            self.canvas.clear('请检查模型文件、缓存目录和推理设备\n' + message)
         else:
-            self.state.setText(f'●  重连 {self.retries} / 3')
-            self.canvas.clear('连接中断，即将重新连接…\n' + message)
+            self.state.setText(f'●  重启 {self.retries} / 3')
+            self.canvas.clear('本地推理中断，即将重启…\n' + message)
             self.retry.start(2000 * self.retries)
 
     def camera_failed(self, message):
@@ -304,8 +312,9 @@ class Viewer(QWidget):
         self.retire()
         self.clear_stats()
         self.size_label.setText('尚未采集')
+        self.device_info.setText('本地 OpenVINO · ' + self.cfg['device'])
         self.state.setText('●  待机')
-        self.canvas.clear('已停止，点击「开始运行」重新连接')
+        self.canvas.clear('已停止，点击「开始运行」再次启动')
         if set(devices()) != set(self.inputs):
             self.refresh()
 
@@ -317,6 +326,10 @@ class Viewer(QWidget):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == '--worker':
+        from worker import run_cli
+
+        return run_cli(sys.argv[2:])
     app = QApplication(sys.argv)
     app.setFont(QFont('Microsoft YaHei UI', 10))
     try:

@@ -1,4 +1,4 @@
-"""Binary-safe framing shared by the SSH client and the Linux worker."""
+"""Binary framing shared by the viewer and inference worker."""
 import json
 import struct
 
@@ -21,7 +21,7 @@ def send(stream, meta, image=b''):
 def read_exact(stream, size):
     data = stream.read(size)
     if len(data) != size:
-        raise EOFError('SSH 数据流中断')
+        raise EOFError('推理通道数据流中断')
     return data
 
 

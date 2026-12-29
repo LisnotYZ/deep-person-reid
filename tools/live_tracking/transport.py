@@ -1,6 +1,5 @@
-"""One SSH process per session, with bounded asynchronous frame delivery."""
-import re
-import shlex
+"""Local worker process with bounded asynchronous frame delivery."""
+import os
 import subprocess
 import sys
 import threading
@@ -18,42 +17,94 @@ from protocol import receive, send
 HERE = Path(__file__).resolve().parent
 FROZEN = getattr(sys, 'frozen', False)
 APP_DIR = Path(sys.executable).parent if FROZEN else HERE
+ROOT = HERE.parents[1]
 
-def load_config():
-    cfg = yaml.safe_load((APP_DIR / 'config.yaml').read_text(encoding='utf8'))
-    if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.@-]*', cfg['host']):
-        raise ValueError('SSH 主机名无效')
-    if not re.fullmatch('cuda:[0-9]+', cfg['device']):
-        raise ValueError('请指定 cuda:0 或其他 CUDA 设备')
-    if type(cfg['jpeg_quality']) is not int or not 1 <= cfg['jpeg_quality'] <= 100:
-        raise ValueError('JPEG 质量应为 1 到 100')
-    for key in ('project', 'python'):
-        if not cfg[key].startswith('/'):
-            raise ValueError(f'{key} 应使用 Linux 绝对路径')
+
+def _resolve_path(value, roots, field, *, directory=False):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{field} 必须指定有效路径')
+    path = Path(value).expanduser()
+    candidates = [path] if path.is_absolute() else [root / path for root in roots]
+    exists = Path.is_dir if directory else Path.is_file
+    for candidate in candidates:
+        if exists(candidate):
+            return candidate.resolve()
+    if directory:
+        if candidates[0].exists():
+            raise ValueError(f'{field} 必须为目录：{candidates[0]}')
+        return candidates[0].resolve()
+    searched = '、'.join(str(candidate) for candidate in candidates)
+    raise FileNotFoundError(f'找不到 {field} 文件：{searched}')
+
+
+def load_config(path=None):
+    roots = (APP_DIR, APP_DIR / '_internal') if FROZEN else (ROOT,)
+    if path is None:
+        path = 'config.yaml' if FROZEN else HERE / 'config.yaml'
+    config_path = _resolve_path(
+        str(path), roots, '配置')
+    cfg = yaml.safe_load(config_path.read_text(encoding='utf-8'))
+    if not isinstance(cfg, dict):
+        raise ValueError('配置文件必须包含键值映射')
+    for key, default in (('device', 'CPU'), ('reid_device', None)):
+        value = cfg.get(key, default)
+        if value is None and key == 'reid_device':
+            cfg.pop(key, None)
+            continue
+        if (not isinstance(value, str)
+                or value.upper() not in ('CPU', 'GPU', 'AUTO')):
+            raise ValueError(f'{key} 必须为 CPU、GPU 或 AUTO')
+        cfg[key] = value.upper()
+    frame_format = cfg.get('frame_format', 'raw')
+    if (not isinstance(frame_format, str)
+            or frame_format.lower() not in ('raw', 'jpeg')):
+        raise ValueError('frame_format 必须为 raw 或 jpeg')
+    cfg['frame_format'] = frame_format.lower()
+    quality = cfg.get('jpeg_quality', 90)
+    if type(quality) is not int or not 1 <= quality <= 100:
+        raise ValueError('jpeg_quality 必须为 1 到 100 的整数')
+    cfg['jpeg_quality'] = quality
+    for key in ('tracking_config', 'detector', 'reid'):
+        cfg[key] = _resolve_path(cfg.get(key), roots, key)
+    cache_dir = cfg.get('cache_dir')
+    if cache_dir is None or (isinstance(cache_dir, str)
+                             and cache_dir.strip().lower() in ('', 'auto')):
+        local = os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local'
+        cfg['cache_dir'] = Path(local).resolve() / 'ReIDViewer' / 'ov_cache'
+    else:
+        cfg['cache_dir'] = _resolve_path(cache_dir, roots, 'cache_dir',
+                                         directory=True)
     return cfg
 
 
 def connect(cfg):
-    command = ('cd ' + shlex.quote(cfg['project']) +
-               ' && exec env YOLOv5_AUTOINSTALL=false ' +
-               shlex.join([cfg['python'], '-B', 'tools/live_tracking/worker.py',
-                           cfg['device']]))
+    command = ([sys.executable, '--worker'] if FROZEN else
+               [sys.executable, '-B', '-u', str(HERE / 'worker.py')])
+    for key in ('tracking_config', 'detector', 'reid', 'device', 'reid_device',
+                'cache_dir'):
+        if cfg.get(key) is not None:
+            command.extend(('--' + key.replace('_', '-'), str(cfg[key])))
+    # Native inference diagnostics also stay outside the installation folder.
+    cwd = Path(cfg['cache_dir'])
+    cwd.mkdir(parents=True, exist_ok=True)
     return subprocess.Popen(
-        ['ssh.exe', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
-         '-o', 'StrictHostKeyChecking=yes', '-o', 'ServerAliveInterval=3',
-         '-o', 'ServerAliveCountMax=2', cfg['host'], command],
+        command, cwd=cwd,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        creationflags=subprocess.CREATE_NO_WINDOW)
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
 
-def encode(image, quality):
+def encode(image, cfg):
     bgr = image.convertToFormat(QImage.Format_BGR888)
     pixels = np.ndarray((bgr.height(), bgr.width(), 3), dtype=np.uint8,
                         buffer=bgr.constBits(), strides=(bgr.bytesPerLine(), 3, 1))
-    ok, buf = cv2.imencode('.jpg', pixels, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if cfg['frame_format'] == 'raw':
+        meta = dict(format='raw', width=bgr.width(), height=bgr.height())
+        return meta, pixels.tobytes()
+    ok, buf = cv2.imencode('.jpg', pixels,
+                           [cv2.IMWRITE_JPEG_QUALITY, cfg['jpeg_quality']])
     if not ok:
         raise ValueError('JPEG 编码失败')
-    return memoryview(buf)
+    return dict(format='jpeg'), memoryview(buf)
 
 
 class Frames:
@@ -93,6 +144,7 @@ class Frames:
 
 class Link(QObject):
     ready = Signal(str)
+    device_changed = Signal(str)
     failed = Signal(str)
     received = Signal()
 
@@ -102,13 +154,17 @@ class Link(QObject):
         self.frames = Frames()
         self.lock = threading.Condition()
         self.stopped = False
+        self.worker_ready = False
         self.output = None
         self.completed = 0
         self.process = None
+        self.stop_timer = None
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def offer(self, image, now):
         with self.lock:
+            if self.stopped:
+                return
             self.frames.offer(image, now)
             self.lock.notify()
 
@@ -124,52 +180,81 @@ class Link(QObject):
 
     def stop(self):
         with self.lock:
+            if self.stopped:
+                return
             self.stopped = True
             self.lock.notify_all()
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+            if self.process is not None:
+                self.stop_timer = threading.Timer(1.5, self.terminate)
+                self.stop_timer.daemon = True
+                self.stop_timer.start()
+
+    def terminate(self):
+        process = self.process
+        if process is not None and process.poll() is None:
+            process.terminate()
 
     def writer(self):
         try:
             while True:
                 with self.lock:
-                    self.lock.wait_for(lambda: self.stopped or
-                                       self.frames.available())
+                    self.lock.wait_for(
+                        lambda: self.stopped
+                        or (self.worker_ready and self.frames.available()))
                     if self.stopped:
-                        return
-                    meta, image = self.frames.take()
-                jpeg = encode(image, self.cfg['jpeg_quality'])
-                send(self.process.stdin, meta, jpeg)
+                        meta, image = dict(type='stop'), None
+                    else:
+                        meta, image = self.frames.take()
+                if image is None:
+                    send(self.process.stdin, meta)
+                    return
+                image_meta, payload = encode(image, self.cfg)
+                send(self.process.stdin, {**meta, **image_meta}, payload)
         except Exception as exc:
             self.errors.append(str(exc))
-            if self.process.poll() is None:
-                self.process.terminate()
+            self.terminate()
 
     def drain(self):
         for line in self.process.stderr:
             self.errors.append(line.decode('utf8', 'replace').strip())
 
+    @staticmethod
+    def device_text(meta):
+        return (f'{meta["device_label"]} · {meta["device_name"]}'
+                f' · ReID {meta["reid_device"]}')
+
     def run(self):
         self.errors = deque(maxlen=6)
+        error = ''
+        p = None
         sender = reader = None
         try:
-            self.process = connect(self.cfg)
-            p = self.process
-            if self.stopped:
-                return
+            p = connect(self.cfg)
+            with self.lock:
+                self.process = p
+                if self.stopped:
+                    return
             reader = threading.Thread(target=self.drain, daemon=True)
             reader.start()
-            hello, _ = receive(p.stdout)
-            if hello['type'] != 'ready':
-                raise ValueError('未收到 GPU 就绪消息')
-            self.ready.emit(hello['gpu'])
             sender = threading.Thread(target=self.writer, daemon=True)
             sender.start()
-            while not self.stopped:
+            hello, _ = receive(p.stdout)
+            if hello['type'] != 'ready':
+                raise ValueError('未收到本地推理就绪消息')
+            with self.lock:
+                if not self.stopped:
+                    self.worker_ready = True
+                    self.lock.notify_all()
+                    self.ready.emit(self.device_text(hello))
+            while True:
                 result, _ = receive(p.stdout)
                 if result['type'] != 'result':
                     raise ValueError('结果格式错误')
                 with self.lock:
+                    if self.stopped:
+                        continue
+                    if 'device_label' in result:
+                        self.device_changed.emit(self.device_text(result))
                     item = self.frames.match(result)
                     self.lock.notify()
                     if item is not None:
@@ -181,10 +266,20 @@ class Link(QObject):
         except Exception as exc:
             error = str(exc)
         finally:
-            report = not self.stopped
-            self.stop()
-            if self.process:
-                self.process.wait()
+            with self.lock:
+                report = not self.stopped
+                self.stopped = True
+                self.lock.notify_all()
+                if self.stop_timer is not None:
+                    self.stop_timer.cancel()
+            if p is not None:
+                if report or sender is None:
+                    self.terminate()
+                try:
+                    p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
                 for thread in (sender, reader):
                     if thread:
                         thread.join(timeout=2)
