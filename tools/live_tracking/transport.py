@@ -103,7 +103,8 @@ def _save_yaml(path, data):
 
 def save_configs(cfg, tracking_cfg):
     tracking_cfg = validate_config({
-        **tracking_cfg, **{key: dict(tracking_cfg[key]) for key in LIVE_DEFAULTS}
+        key: value.copy() if isinstance(value, dict) else value
+        for key, value in tracking_cfg.items()
     })
     original = cfg['config_path']
     data = yaml.safe_load(original.read_text(encoding='utf-8'))
@@ -202,6 +203,7 @@ class Link(QObject):
         self.frames = Frames()
         self.lock = threading.Condition()
         self.pending_config = {}
+        self.pending_selection = None
         self.frame_options = {key: config[key]
                               for key in ('frame_format', 'jpeg_quality')}
         self.stopped = False
@@ -219,11 +221,20 @@ class Link(QObject):
             self.frames.offer(image, now)
             self.lock.notify()
 
-    def update_tracking_config(self, tracking_cfg):
+    def update_tracking_config(self, tracking_cfg, *, reset=False):
         with self.lock:
             for section, values in tracking_cfg.items():
                 self.pending_config.setdefault(section, {}).update(values)
+            if reset:
+                self._reset_frames()
             self.lock.notify_all()
+
+    def select_target(self, x, y):
+        with self.lock:
+            if self.worker_ready and not self.stopped:
+                self.pending_selection = dict(type='select_target', x=x, y=y,
+                                              session=self.frames.session)
+                self.lock.notify_all()
 
     def update_frame_options(self, frame_format, jpeg_quality):
         with self.lock:
@@ -232,8 +243,11 @@ class Link(QObject):
 
     def reset(self):
         with self.lock:
-            self.frames.reset()
-            self.output = None
+            self._reset_frames()
+
+    def _reset_frames(self):
+        self.frames.reset()
+        self.output = self.pending_selection = None
 
     def pop(self):
         with self.lock:
@@ -262,14 +276,16 @@ class Link(QObject):
                 with self.lock:
                     self.lock.wait_for(
                         lambda: self.stopped
-                        or (self.worker_ready and
-                            (self.pending_config or self.frames.available())))
+                        or (self.worker_ready and (self.pending_config
+                            or self.pending_selection or self.frames.available())))
                     image = None
                     if self.stopped:
                         meta = dict(type='stop')
                     elif self.pending_config:
                         meta = dict(type='config', tracking=self.pending_config)
                         self.pending_config = {}
+                    elif self.pending_selection:
+                        meta, self.pending_selection = self.pending_selection, None
                     else:
                         meta, image = self.frames.take()
                         options = self.frame_options

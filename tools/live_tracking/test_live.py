@@ -7,10 +7,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
 import yaml
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -19,11 +21,12 @@ import transport
 import viewer
 from camera import RateLimit
 from canvas import Canvas
-from config_loader import LIVE_DEFAULTS, apply_live_config
+from config_loader import (LIVE_DEFAULTS, OC_SORT_DEFAULTS, apply_live_config,
+                           validate_config)
 from protocol import HEADER, MAX_IMAGE, MAX_JSON, receive, send
 from transport import (Frames, Link, connect, encode, load_config,
                        load_tracking_config, save_configs)
-from worker import decode_frame
+from worker import decode_frame, serve
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -75,6 +78,7 @@ class ConfigTests(unittest.TestCase):
                            jpeg_quality=83)
                 tracker['detection']['confidence'] = .52
                 tracker['tracking']['max_targets'] = 8
+                tracker['tracking'].update(algorithm='oc_sort', ocsort_box_mode='body')
                 save_configs(cfg, tracker)
                 restored = load_config()
                 self.assertEqual(restored, cfg)
@@ -89,6 +93,8 @@ class ConfigTests(unittest.TestCase):
         for invalid in (
             {'tracking': {'max_targets': True}},
             {'tracking': {'lost_timeout': float('nan')}},
+            {'tracking': {'algorithm': 'oc-sort'}},
+            {'tracking': {'ocsort_box_mode': ['body']}},
             {'detection': {'confidence': 1.01}},
             {'reid': {'similarity_threshold': '.75'}},
             {'reid': {'input_height': 128}},
@@ -97,6 +103,22 @@ class ConfigTests(unittest.TestCase):
                 apply_live_config(cfg, {**invalid, 'detection': {
                     'nms_iou': .55, **invalid.get('detection', {})}})
         self.assertEqual(cfg, load_tracking_config(load_config()))
+
+    def test_oc_sort_config_legacy_defaults_and_validation(self):
+        cfg = load_tracking_config(load_config())
+        cfg['tracking'].pop('algorithm')
+        cfg['tracking'].pop('ocsort_box_mode')
+        cfg.pop('oc_sort')
+        validate_config(cfg)
+        self.assertEqual(cfg['tracking']['algorithm'], 'reid')
+        self.assertEqual(cfg['tracking']['ocsort_box_mode'], 'head')
+        self.assertEqual(cfg['oc_sort'], OC_SORT_DEFAULTS)
+        for overrides in (None, {'head_class': True}, {'min_hits': 1.5},
+                          {'lost_refound_hits': -1}, {'max_refound_age': 81},
+                          {'low_thresh': .6}, {'inertia': float('inf')},
+                          {'appearance_thresh': float('nan')}):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                validate_config(dict(cfg, oc_sort=overrides))
 
     def test_config_validation(self):
         raw = yaml.safe_load((transport.HERE / 'config.yaml').read_text(
@@ -270,6 +292,87 @@ class PipelineTests(unittest.TestCase):
 
 
 class LocalWorkerTests(unittest.TestCase):
+    def test_hot_switch_and_click_share_one_model_process(self):
+        cfg = load_config()
+        source, output = io.BytesIO(), io.BytesIO()
+        args = SimpleNamespace(**{key: cfg[key] for key in
+                                  ('tracking_config', 'detector', 'reid', 'cache_dir')},
+                               device='CPU', reid_device='CPU')
+        heads = np.array([[12, 10, 22, 20, .95], [145, 10, 155, 20, .95]],
+                         dtype=np.float32)
+        bodies = np.array([[8, 9, 29, 65, .95], [140, 9, 160, 65, .95]],
+                          dtype=np.float32)
+
+        def config(**tracking):
+            send(source, dict(type='config', tracking={'tracking': tracking}))
+
+        def frame(seq):
+            send(source, dict(type='frame', format='raw', width=240, height=120,
+                              session=0, seq=seq, timestamp=seq / 15),
+                 bytes(240 * 120 * 3))
+
+        frame(1)
+        config(algorithm='oc_sort')
+        frame(2)
+        frame(3)
+        config(ocsort_box_mode='body')
+        frame(4)
+        send(source, dict(type='select_target', session=1, x=17, y=62))
+        frame(5)
+        send(source, dict(type='select_target', session=0, x=17, y=62))
+        frame(6)
+        config(ocsort_box_mode='head')
+        frame(7)
+        send(source, dict(type='config', tracking={
+            'detection': {'confidence': .50, 'nms_iou': .55},
+            'reid': {'recovery_threshold': .80}}))
+        frame(8)
+        config(algorithm='reid')
+        send(source, dict(type='select_target', session=0, x=150, y=62))
+        frame(9)
+        config(algorithm='oc_sort')
+        frame(10)
+        send(source, dict(type='stop'))
+        source.seek(0)
+
+        with patch('inference_ov.OpenVINOModels') as factory:
+            models = factory.return_value
+            models.device = models.reid_device = models.device_label = 'CPU'
+            models.device_name = 'CPU test'
+            models.detect.return_value = bodies
+            models.detect_dual.return_value = heads, bodies
+            feature = np.eye(1, 512, dtype=np.float32)
+            models.extract.side_effect = lambda frame, boxes: np.repeat(
+                feature, len(boxes), axis=0)
+            serve(source, output, args)
+            factory.assert_called_once()
+            self.assertEqual(models.detect_dual.call_args.args[1], .40)
+            self.assertEqual(models.detect_dual.call_args.kwargs['nms_iou'], .55)
+            self.assertEqual(models.detect.call_count, 3)
+
+        output.seek(0)
+        self.assertEqual(receive(output)[0]['type'], 'ready')
+        results = {seq: receive(output)[0] for seq in range(1, 11)}
+        for seq in (1, 9):
+            self.assertEqual(results[seq]['algorithm'], 'reid')
+            self.assertTrue(results[seq]['tracks'])
+            self.assertTrue(all(not t['primary'] for t in results[seq]['tracks']))
+        self.assertEqual(results[2]['algorithm'], 'oc_sort')
+        self.assertEqual(len(results[2]['tracks']), 2)
+        old_primary = results[3]['tracks'][0]
+        self.assertTrue(old_primary['primary'])
+        self.assertEqual(old_primary['box'], heads[1, :4].tolist())
+        self.assertEqual(results[4]['box_mode'], 'body')
+        self.assertEqual(results[4]['tracks'][0]['id'], old_primary['id'])
+        self.assertEqual(results[4]['tracks'][0]['box'], [142, 10, 158, 65])
+        self.assertEqual(results[5]['tracks'][0]['id'], old_primary['id'])
+        for seq in (6, 7, 8):
+            self.assertTrue(results[seq]['tracks'][0]['primary'])
+            self.assertNotEqual(results[seq]['tracks'][0]['id'], old_primary['id'])
+        self.assertEqual(results[7]['tracks'][0]['box'], heads[0, :4].tolist())
+        self.assertEqual(results[10]['algorithm'], 'oc_sort')
+        self.assertFalse(any(t['primary'] for t in results[10]['tracks']))
+
     def test_raw_session_reset_and_graceful_stop(self):
         app = application()
         with tempfile.TemporaryDirectory(dir=transport.ROOT) as tmp:
@@ -329,6 +432,20 @@ class LocalWorkerTests(unittest.TestCase):
                 recovered = frame(0)[1]['tracks']
                 self.assertEqual([track['id'] for track in recovered],
                                  [track['id'] for track in first['tracks']])
+                link.update_tracking_config({'tracking': {'algorithm': 'oc_sort'}})
+                oc_head = frame(0)[1]
+                self.assertEqual(oc_head['algorithm'], 'oc_sort')
+                head, = oc_head['tracks']
+                link.select_target(300, 120)
+                link.update_tracking_config({'tracking': {'ocsort_box_mode': 'body'}})
+                oc_body = frame(0)[1]
+                self.assertEqual(oc_body['box_mode'], 'body')
+                body, = oc_body['tracks']
+                self.assertEqual(body['id'], head['id'])
+                self.assertTrue(body['primary'] and body['sampled'])
+                self.assertGreater(body['box'][3], head['box'][3] + 50)
+                link.update_tracking_config({'tracking': {'algorithm': 'reid'}})
+                self.assertEqual(frame(0)[1]['algorithm'], 'reid')
                 link.update_frame_options('raw', 90)
                 link.reset()
                 samples = [frame(1) for _ in range(5)]
@@ -347,6 +464,36 @@ class LocalWorkerTests(unittest.TestCase):
 
 
 class RenderingTests(unittest.TestCase):
+    def test_oc_sort_canvas_highlight_and_click_inside_image(self):
+        app = application()
+        canvas = Canvas()
+        canvas.resize(320, 260)
+        image = QImage(160, 90, QImage.Format_RGB32)
+        image.fill(QColor('#181715'))
+        tracks = [dict(box=[35, 20, 55, 50], id=1, primary=True, color=0,
+                       uncertain=False, occluded=False, sampled=True),
+                  dict(box=[90, 25, 110, 55], id=2, primary=False, color=1,
+                       uncertain=False, occluded=False, sampled=False)]
+        result = dict(tracks=tracks, algorithm='oc_sort', box_mode='head')
+        canvas.present((time.perf_counter(), image, result))
+        clicked = []
+        canvas.target_clicked.connect(lambda x, y: clicked.append((x, y)))
+        canvas.show()
+        app.processEvents()
+        try:
+            rendered = canvas.grab().toImage()
+            self.assertEqual(rendered.pixelColor(70, 110).name(), '#ffd27a')
+            self.assertEqual(rendered.pixelColor(180, 118).name(), '#60a5fa')
+            QTest.mouseClick(canvas, Qt.LeftButton, pos=QPoint(80, 80))
+            QTest.mouseClick(canvas, Qt.LeftButton, pos=QPoint(80, 20))
+            QTest.mouseClick(canvas, Qt.RightButton, pos=QPoint(80, 80))
+            self.assertEqual(clicked, [(40., 20.)])
+            canvas.present((time.perf_counter(), image, dict(result, algorithm='reid')))
+            QTest.mouseClick(canvas, Qt.LeftButton, pos=QPoint(80, 80))
+            self.assertEqual(clicked, [(40., 20.)])
+        finally:
+            canvas.close()
+
     def test_canvas_hud_repaint_does_not_count_as_displayed(self):
         app = application()
         canvas = Canvas()
@@ -405,6 +552,26 @@ class RenderingTests(unittest.TestCase):
                 link.update_tracking_config.assert_called_once()
                 packet, = link.update_tracking_config.call_args.args
                 self.assertEqual(packet['detection']['confidence'], .54)
+                self.assertTrue(window.box_mode_row.isHidden())
+                window.algorithm_buttons['oc_sort'].click()
+                self.assertFalse(window.box_mode_row.isHidden())
+                self.assertTrue(window.box_mode_buttons['head'].isChecked())
+                self.assertFalse(window.threshold_controls['reid', 'extract_interval'].isEnabled())
+                self.assertFalse(window.threshold_controls['reid', 'similarity_threshold'].isEnabled())
+                self.assertIn('0.54', confidence.toolTip())
+                self.assertIn('0.44', confidence.toolTip())
+                self.assertIn('0.50', confidence.toolTip())
+                self.assertTrue(link.update_tracking_config.call_args.kwargs['reset'])
+                window.box_mode_buttons['body'].click()
+                self.assertEqual(window.tracking['tracking']['ocsort_box_mode'], 'body')
+                self.assertFalse(link.update_tracking_config.call_args.kwargs['reset'])
+                window.canvas.target_clicked.emit(12., 30.)
+                link.select_target.assert_called_once_with(12., 30.)
+                window.algorithm_buttons['reid'].click()
+                self.assertTrue(window.box_mode_row.isHidden())
+                self.assertTrue(window.threshold_controls['reid', 'extract_interval'].isEnabled())
+                self.assertTrue(window.threshold_controls['reid', 'similarity_threshold'].isEnabled())
+                self.assertEqual(confidence.toolTip(), '')
                 window.tab_buttons[1].click()
                 self.assertEqual(window.pages.currentIndex(), 1)
                 window.option_buttons['device']['GPU'].click()
@@ -425,6 +592,8 @@ class RenderingTests(unittest.TestCase):
                     **load_tracking_config(load_config())['detection'],
                     **LIVE_DEFAULTS['detection']})
                 self.assertEqual(confidence.value(), 35)
+                self.assertTrue(window.algorithm_buttons['reid'].isChecked())
+                self.assertTrue(window.box_mode_buttons['head'].isChecked())
                 self.assertTrue(window.restart_notice.isVisible())
                 window.tab_buttons[0].click()
                 self.assertEqual(window.pages.currentIndex(), 0)

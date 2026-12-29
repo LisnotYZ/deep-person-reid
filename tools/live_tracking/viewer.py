@@ -16,6 +16,7 @@ from camera import Camera, devices, formats
 from canvas import Canvas
 from transport import (LIVE_DEFAULTS, Link, load_config, load_tracking_config,
                        save_configs)
+from config_loader import OC_SORT_DEFAULTS, live_oc_sort_params
 
 STYLE = """
 QWidget {color:#1F1E1C; font-size:13px}
@@ -176,6 +177,7 @@ class Viewer(QWidget):
         main.addWidget(self.sidebar)
 
         self.canvas.displayed.connect(self.painted)
+        self.canvas.target_clicked.connect(self.select_target)
         self.media = QMediaDevices(self)
         self.media.videoInputsChanged.connect(self.hotplug)
         self.timer = QTimer(self, interval=1000)
@@ -296,8 +298,24 @@ class Viewer(QWidget):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 2, 0, 0)
         layout.setSpacing(5)
+        layout.addWidget(label('跟踪算法', 'field'))
+        algorithm, self.algorithm_buttons = segments(
+            page, (('reid', 'ReID 多目标'), ('oc_sort', 'OC-SORT')),
+            lambda value: self.set_tracking_option('algorithm', value))
+        layout.addLayout(algorithm)
+        self.box_mode_row = QWidget()
+        box_mode = QVBoxLayout(self.box_mode_row)
+        box_mode.setContentsMargins(0, 0, 0, 0)
+        box_mode.setSpacing(5)
+        box_mode.addWidget(label('显示框模式', 'field'))
+        segments_row, self.box_mode_buttons = segments(
+            self.box_mode_row, (('head', '人头框'), ('body', '全身框')),
+            lambda value: self.set_tracking_option('ocsort_box_mode', value))
+        box_mode.addLayout(segments_row)
+        layout.addWidget(self.box_mode_row)
         self.threshold_controls = {}
         self.threshold_labels = {}
+        self.threshold_titles = {}
         for section, key, text, low, high in THRESHOLDS:
             value = label('', 'field')
             slider = QSlider(Qt.Horizontal)
@@ -308,7 +326,8 @@ class Viewer(QWidget):
             slider.setPageStep(5)
             self.threshold_controls[section, key] = slider
             self.threshold_labels[section, key] = value
-            layout.addLayout(row(label(text, 'field'), None, value))
+            title = self.threshold_titles[section, key] = label(text, 'field')
+            layout.addLayout(row(title, None, value))
             layout.addWidget(slider)
             slider.valueChanged.connect(
                 lambda n, s=section, k=key: self.set_threshold(s, k, n / 100))
@@ -325,7 +344,8 @@ class Viewer(QWidget):
                 control.setRange(1, maximum)
             control.setSuffix(suffix)
             control.setAccessibleName(text)
-            layout.addLayout(row(label(text, 'field'), None, control))
+            title = self.threshold_titles[section, key] = label(text, 'field')
+            layout.addLayout(row(title, None, control))
             self.threshold_controls[section, key] = control
             control.valueChanged.connect(
                 lambda n, s=section, k=key: self.set_threshold(s, k, n))
@@ -368,24 +388,87 @@ class Viewer(QWidget):
             control.blockSignals(False)
             if display:
                 display.setText(f'{value:.2f}')
-            control.setToolTip(str(value) if (
-                (round(value * 100) if display else value) != control.value()
-            ) else '')
+        self.sync_tracking_options()
+
+    def sync_tracking_options(self):
+        tracking = self.tracking['tracking']
+        oc_sort = tracking['algorithm'] == 'oc_sort'
+        self.algorithm_buttons[tracking['algorithm']].setChecked(True)
+        self.box_mode_buttons[tracking['ocsort_box_mode']].setChecked(True)
+        self.box_mode_row.setVisible(oc_sort)
+        self.box_mode_row.setEnabled(oc_sort)
+        self.sync_threshold_tooltips()
+
+    def sync_threshold_tooltips(self):
+        oc_sort = self.tracking['tracking']['algorithm'] == 'oc_sort'
+        tips = {}
+        disabled = {}
+        if oc_sort:
+            p = live_oc_sort_params(self.tracking)
+            ref = OC_SORT_DEFAULTS
+            tips = {
+                ('detection', 'confidence'):
+                    f"高分 {p['high_thresh']:.2f}，低分 {p['low_thresh']:.2f}。"
+                    f"CV22 原版 {ref['high_thresh']:.2f} / {ref['low_thresh']:.2f}。",
+                ('detection', 'nms_iou'):
+                    f"人头和全身分别执行 NMS，IoU {self.tracking['detection']['nms_iou']:.2f}。"
+                    'CV22 原版 0.45。',
+                ('reid', 'recovery_threshold'):
+                    f"找回要求余弦距离 < {p['appearance_thresh']:.4f}。"
+                    f"CV22 原版 {ref['appearance_thresh']:.2f}。",
+                ('reid', 'occlusion_threshold'):
+                    f"重叠人头框 IoU > {p['occlusion_iou_thresh']:.2f} 时计入遮挡判定。"
+                    f"CV22 原版 {ref['occlusion_iou_thresh']:.2f}。",
+                ('tracking', 'lost_timeout'):
+                    f"主目标等待 {p['max_refound_age']} 帧，轨迹保留 {p['max_age']} 帧。"
+                    f"CV22 原版 {ref['max_refound_age']} / {ref['max_age']} 帧。",
+                ('tracking', 'max_targets'):
+                    f"最多显示 {self.tracking['tracking']['max_targets']} 人，主目标优先。"
+                    'CV22 原版输出单个主目标。',
+            }
+            disabled = {
+                ('reid', 'similarity_threshold'): 'OC-SORT 使用 IoU 和运动方向关联，离场找回使用独立阈值。',
+                ('reid', 'extract_interval'): 'OC-SORT 在主目标可见且匹配到全身框时逐帧提取特征。',
+            }
+        for field, control in self.threshold_controls.items():
+            section, key = field
+            value = self.tracking[section][key]
+            shown = round(value * 100) if field in self.threshold_labels else value
+            fallback = str(value) if shown != control.value() else ''
+            tip = tips.get(field, disabled.get(field, fallback))
+            control.setToolTip(tip)
+            self.threshold_titles[field].setToolTip(tip)
+            control.setEnabled(field not in disabled)
+
+    def set_tracking_option(self, key, value):
+        if self.tracking['tracking'][key] == value:
+            return
+        self.tracking['tracking'][key] = value
+        self.sync_tracking_options()
+        self.apply_tracking_options(reset=key == 'algorithm')
+
+    def apply_tracking_options(self, *, reset):
+        self.debounce.stop()
+        if self.link:
+            self.tracks = 0
+            self.canvas.clear('等待切换后的跟踪结果…')
+        self.push_thresholds(reset=reset)
 
     def set_threshold(self, section, key, value):
         self.tracking[section][key] = value
         display = self.threshold_labels.get((section, key))
         if display:
             display.setText(f'{value:.2f}')
-        self.threshold_controls[section, key].setToolTip('')
+        self.sync_threshold_tooltips()
         self.debounce.start()
 
-    def push_thresholds(self):
+    def push_thresholds(self, *, reset=False):
         if self.link:
-            self.link.update_tracking_config({
+            patch = {
                 section: {key: self.tracking[section][key] for key in keys}
                 for section, keys in LIVE_DEFAULTS.items()
-            })
+            }
+            self.link.update_tracking_config(patch, reset=reset)
 
     def device_options(self):
         return self.cfg['device'], self.cfg.get('reid_device', 'CPU')
@@ -437,11 +520,16 @@ class Viewer(QWidget):
 
     def restore_defaults(self):
         self.cfg.update(OPTION_DEFAULTS)
+        tracking = self.tracking['tracking']
+        reset = tracking['algorithm'] != LIVE_DEFAULTS['tracking']['algorithm']
         for section, defaults in LIVE_DEFAULTS.items():
             self.tracking[section].update(defaults)
         self.sync_thresholds()
         self.set_option('frame_format', self.cfg['frame_format'])
-        self.debounce.start()
+        if reset:
+            self.apply_tracking_options(reset=True)
+        else:
+            self.debounce.start()
 
     def clear_save_feedback(self):
         self.save_feedback.hide()
@@ -655,12 +743,23 @@ class Viewer(QWidget):
             return
         item = self.link.pop()
         if item:
+            result = item[2]
+            tracking = self.tracking['tracking']
+            if (result['algorithm'] != tracking['algorithm'] or
+                    (result['algorithm'] == 'oc_sort'
+                     and result['box_mode'] != tracking['ocsort_box_mode'])):
+                return
             self.retries = 0
             self.last_result = time.perf_counter()
             self.tracks = len(item[2]['tracks'])
             self.models.append(item[2]['model_ms'])
             self.detect_times.append(item[2]['detect_ms'])
             self.canvas.present(item)
+
+    @Slot(float, float)
+    def select_target(self, x, y):
+        if self.link and self.tracking['tracking']['algorithm'] == 'oc_sort':
+            self.link.select_target(x, y)
 
     def painted(self, delay):
         self.shown += 1

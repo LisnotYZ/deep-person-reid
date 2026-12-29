@@ -10,6 +10,7 @@ COLORS = ['#52C488', '#60A5FA', '#E08B5A', '#C084FC', '#38BDF8']
 
 class Canvas(QWidget):
     displayed = Signal(float)
+    target_clicked = Signal(float, float)
 
     def __init__(self):
         super().__init__()
@@ -37,6 +38,26 @@ class Canvas(QWidget):
         self.metrics = metrics
         self.update()
 
+    def frame_rect(self, image):
+        scale = min(self.width() / image.width(), self.height() / image.height())
+        w, h = image.width() * scale, image.height() * scale
+        rect = QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
+        return rect, scale
+
+    def mousePressEvent(self, event):
+        if self.item and event.button() == Qt.LeftButton:
+            _, image, result = self.item
+            frame, scale = self.frame_rect(image)
+            point = event.position()
+            if (result.get('algorithm') == 'oc_sort' and frame.contains(point)
+                    and point.x() < frame.right()
+                    and point.y() < frame.bottom()):
+                point = (point - frame.topLeft()) / scale
+                self.target_clicked.emit(point.x(), point.y())
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
@@ -48,11 +69,8 @@ class Canvas(QWidget):
         frame = viewport
         if self.item:
             now, image, result = self.item
-            scale = min(self.width() / image.width(),
-                        self.height() / image.height())
-            w, h = image.width() * scale, image.height() * scale
-            frame = QRectF((self.width() - w) / 2, (self.height() - h) / 2,
-                           w, h)
+            frame, scale = self.frame_rect(image)
+            w, h = frame.width(), frame.height()
             p.drawImage(frame, image)
             p.save()
             p.translate(frame.topLeft())
@@ -70,18 +88,22 @@ class Canvas(QWidget):
 
     def draw_tracks(self, p, tracks, scale, w, h):
         p.setFont(QFont('Segoe UI', 9, QFont.DemiBold))
-        for t in tracks:
+        for t in sorted(tracks, key=lambda t: t.get('primary', False)):
             x, y, right, bottom = [value * scale for value in t['box']]
             color = QColor('#E8B858' if t['uncertain'] else
                            COLORS[t['color'] % len(COLORS)])
             label = 'ID?' if t['uncertain'] else f"ID {t['id']}"
+            primary = t.get('primary', False)
+            if primary:
+                label = f'★ 主 {label}'
+                color = QColor('#FFD27A')
             if self.occ and t['occluded']:
                 label += '  OCC'
             if self.reid and t['sampled']:
                 label += '  ReID'
             p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(color, 2, Qt.DashLine if t['uncertain']
-                          else Qt.SolidLine))
+            style = Qt.DashLine if t['uncertain'] else Qt.SolidLine
+            p.setPen(QPen(color, 3 if primary else 2, style))
             p.drawRoundedRect(QRectF(x, y, right - x, bottom - y), 6, 6)
             width = p.fontMetrics().horizontalAdvance(label) + 14
             if width + 2 > w or h < 23:
@@ -111,10 +133,15 @@ class Canvas(QWidget):
 
     def draw_hud(self, p, frame):
         m = self.metrics
+        result = self.item[2] if self.item else {}
+        algorithm = 'ReID'
+        if result.get('algorithm') == 'oc_sort':
+            mode = '全身' if result.get('box_mode') == 'body' else '人头'
+            algorithm = f'OC-SORT ({mode})'
         lines = [
             ('#6EE7B7', f"推理 {m['infer']:.1f} FPS",
              f"驱动 {m['drv']:.0f} · 采集 {m['cap']:.0f} · 显示 {m['show']:.1f}"),
-            ('#F5A97F', f"跟踪 {m['tracks']} / {m['max_targets']} 人", ''),
+            ('#F5A97F', f"跟踪 {m['tracks']} / {m['max_targets']} 人", algorithm),
             ('#7DD3FC', f"耗时 {m['model']:.1f} ms",
              f"检测 {m['detect']:.1f} ms"),
             ('#FCD34D', f"延迟 {m['delay']:.0f} ms", ''),

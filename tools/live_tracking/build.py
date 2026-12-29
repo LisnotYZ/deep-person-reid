@@ -51,7 +51,7 @@ def check_sources(env):
                    cwd=ROOT, env=dict(env, QT_QPA_PLATFORM='offscreen'),
                    check=True)
     subprocess.run(python + ['unittest', '-v', 'test_tracker',
-                             'test_inference_ov'],
+                             'test_inference_ov', 'test_oc_sort'],
                    cwd=TRACKING, env=env, check=True)
 
 
@@ -65,7 +65,8 @@ def freeze(work, env):
             '--distpath', str(work / 'dist'), '--log-level', 'WARN',
             '--paths', str(HERE), '--paths', str(TRACKING),
             '--collect-binaries', 'openvino']
-    for module in ('worker', 'config_loader', 'inference_ov', 'tracker'):
+    for module in ('worker', 'config_loader', 'inference_ov', 'tracker',
+                   'oc_sort_tracker'):
         args.extend(('--hidden-import', module))
     for module in ('torch', 'torchvision', 'ultralytics', 'av', 'matplotlib',
                    'pandas', 'setuptools', 'pkg_resources'):

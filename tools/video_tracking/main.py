@@ -6,12 +6,9 @@ from pathlib import Path
 
 import av
 import cv2
-import torch
 import yaml
 
 from config_loader import DEFAULT, read_config
-from inference import Models
-from tracker import Tracker
 
 COLORS = [(40, 220, 40), (255, 140, 50), (50, 70, 255), (230, 60, 230),
           (240, 220, 30)]
@@ -88,7 +85,6 @@ def transcode(src, output, process):
     return count
 
 
-@torch.inference_mode()
 def run(args):
     if not args.input.is_file():
         raise FileNotFoundError(args.input)
@@ -97,17 +93,43 @@ def run(args):
     if args.output.exists() and args.output.samefile(args.input):
         raise ValueError('Input and output must differ')
     cfg = read_config(args.config)
-    tracker = Tracker(cfg)
     with av.open(str(args.input)) as src:
         if not src.streams.video:
             raise ValueError('Input contains no video stream')
-        models = Models(cfg, args.device)
+        if cfg['tracking']['algorithm'] == 'oc_sort':
+            from inference_ov import OpenVINOModels
+            from oc_sort_tracker import OCSortTracker
 
-        def process(image, now):
-            detections = models.detect(image)
-            tracks = tracker.step(detections, now,
-                                  lambda boxes: models.extract(image, boxes))
-            annotate(image, tracks)
+            models = OpenVINOModels(cfg, args.device or 'CPU')
+            tracker = OCSortTracker(cfg)
+
+            def process(image, _now):
+                heads, persons = models.detect_dual(image)
+                tracks = tracker.step(heads, persons, image.shape,
+                                      lambda boxes: models.extract(image, boxes))
+                for track in reversed(tracks):
+                    x, y, r, b = track['box'].round().astype(int)
+                    color = COLORS[track['color_index'] % len(COLORS)]
+                    width = 3 if track['primary'] else 2
+                    cv2.rectangle(image, (x, y), (r, b), color, width)
+                    cv2.putText(image, f"ID {track['id']}", (x, max(20, y - 5)),
+                                cv2.FONT_HERSHEY_SIMPLEX, .65, color, width,
+                                cv2.LINE_AA)
+        else:
+            import torch
+
+            from inference import Models
+            from tracker import Tracker
+
+            models = Models(cfg, args.device or 'cuda:0')
+            tracker = Tracker(cfg)
+
+            @torch.inference_mode()
+            def process(image, now):
+                detections = models.detect(image)
+                tracks = tracker.step(detections, now,
+                                      lambda boxes: models.extract(image, boxes))
+                annotate(image, tracks)
 
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=args.output.parent) as temp:
@@ -122,7 +144,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--device', default='cuda:0')
+    parser.add_argument('--device', help='default: cuda:0 for ReID, CPU for OC-SORT')
     parser.add_argument('--config', type=Path, default=DEFAULT)
     try:
         run(parser.parse_args())

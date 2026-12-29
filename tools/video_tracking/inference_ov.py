@@ -6,6 +6,8 @@ import cv2
 import numpy as np
 import openvino as ov
 
+from config_loader import OC_SORT_DEFAULTS
+
 ROOT = Path(__file__).resolve().parents[2]
 LOGGER = logging.getLogger(__name__)
 MEAN = np.array([.485, .456, .406], dtype=np.float32)[None, :, None, None]
@@ -44,16 +46,19 @@ def scale_boxes(input_shape, boxes, frame_shape, ratio_pad=None):
     return boxes
 
 
-def non_max_suppression(prediction, confidence, nms_iou, person_class):
+def non_max_suppression(prediction, confidence, nms_iou, person_class, *,
+                        inclusive=False):
     """Decode one YOLOv5 prediction to XYXY and confidence."""
     candidates = prediction[0]
     if not 0 <= person_class < candidates.shape[1] - 5:
         raise ValueError(f'Invalid detector class index: {person_class}')
-    candidates = candidates[candidates[:, 4] > confidence]
+    meets_threshold = np.greater_equal if inclusive else np.greater
+    candidates = candidates[meets_threshold(candidates[:, 4], confidence)]
     scores_by_class = candidates[:, 5:] * candidates[:, 4:5]
     scores = scores_by_class[:, person_class]
     mask = ((scores_by_class.argmax(axis=1) == person_class)
-            & (scores > confidence) & np.isfinite(candidates[:, :4]).all(1)
+            & meets_threshold(scores, confidence)
+            & np.isfinite(candidates[:, :4]).all(1)
             & (candidates[:, 2:4] > 0).all(1))
     candidates, scores = candidates[mask], scores[mask]
     center, half_size = candidates[:, :2], candidates[:, 2:4] / 2
@@ -107,6 +112,7 @@ class OpenVINOModels:
     def __init__(self, config, device='CPU', reid_device=None, cache_dir=None):
         self.det = config['detection']
         self.reid = config['reid']
+        self.oc_sort = config.get('oc_sort', OC_SORT_DEFAULTS)
         self.batches = self.crops = 0
         self.core = ov.Core()
         if cache_dir is not None:
@@ -166,6 +172,29 @@ class OpenVINOModels:
             self.det['person_class'])
         scale_boxes(image.shape[:2], boxes, frame.shape, (ratio, pad))
         return boxes[(boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])]
+
+    def detect_dual(self, frame, head_confidence=None, person_confidence=None,
+                    nms_iou=None):
+        if head_confidence is None:
+            head_confidence = min(self.oc_sort['low_thresh'],
+                                  self.oc_sort['high_thresh'])
+        if person_confidence is None:
+            person_confidence = self.det['confidence']
+        if nms_iou is None:
+            nms_iou = self.det['nms_iou']
+        image, ratio, pad = letterbox(frame, self.det['input_size'])
+        prediction = self.yolo([_rgb_tensor(image[None])])[0]
+        results = []
+        for class_id, confidence in (
+                (self.oc_sort['head_class'], head_confidence),
+                (self.det['person_class'], person_confidence)):
+            boxes = non_max_suppression(prediction, confidence, nms_iou,
+                                        class_id, inclusive=True)
+            scale_boxes(image.shape[:2], boxes, frame.shape, (ratio, pad))
+            valid = (np.isfinite(boxes).all(axis=1)
+                     & (boxes[:, 2:4] > boxes[:, :2]).all(axis=1))
+            results.append(boxes[valid].astype(np.float32, copy=False))
+        return tuple(results)
 
     def extract(self, frame, boxes):
         if not len(boxes):

@@ -7,12 +7,29 @@ detection:
   person_class: 1
 
 tracking:
+  algorithm: reid
+  ocsort_box_mode: head
   max_targets: 5
   match_iou: 0.30
   lost_timeout: 5.0
   confirm_frames: 3
   uncertain_timeout: 2.0
   rebuild_confirm_frames: 5
+
+oc_sort:
+  head_class: 0
+  high_thresh: 0.50
+  low_thresh: 0.40
+  iou_thresh: 0.05
+  inertia: 3.0
+  distance_thresh: 20.0
+  max_age: 80
+  min_hits: 5
+  lost_refound_hits: 0
+  max_refound_age: 30
+  appearance_thresh: 0.20
+  occlusion_iou_thresh: 0.20
+  ema_alpha: 0.90
 
 reid:
   weights: model/osnet_x0_25_msmt17_256x128_amsgrad_ep180_stp80_lr0.003_b128_fb10_softmax_labelsmooth_flip.pth

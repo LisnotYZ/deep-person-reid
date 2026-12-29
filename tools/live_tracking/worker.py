@@ -43,6 +43,7 @@ def serve(source, output, args):
                                / 'video_tracking'))
     from config_loader import apply_live_config, read_config
     from inference_ov import OpenVINOModels
+    from oc_sort_tracker import OCSortTracker
     from tracker import Tracker
 
     start = time.perf_counter()
@@ -63,39 +64,61 @@ def serve(source, output, args):
                       startup_ms=1000 * (time.perf_counter() - start)))
     auto = 'AUTO' in (args.device, args.reid_device)
     session = object()
+    tracker = None
+
+    def make_tracker():
+        if config['tracking']['algorithm'] == 'oc_sort':
+            return OCSortTracker(config, live=True)
+        return Tracker(config)
+
     while True:
         meta, payload = receive(source)
         if meta['type'] == 'stop':
             return
         if meta['type'] == 'config':
+            algorithm = config['tracking']['algorithm']
             apply_live_config(config, meta.get('tracking'))
+            if tracker is not None:
+                if algorithm != config['tracking']['algorithm']:
+                    tracker = make_tracker()
+                elif algorithm == 'oc_sort':
+                    tracker.apply_config(config)
+            continue
+        if meta['type'] == 'select_target':
+            if (isinstance(tracker, OCSortTracker)
+                    and meta.get('session', session) == session):
+                tracker.change_track_by_position(meta['x'], meta['y'])
             continue
         if meta['type'] != 'frame':
             raise ValueError('未知的推理请求')
         if session != meta['session']:
-            tracker = Tracker(config)
+            tracker = make_tracker()
             session = meta['session']
         frame = decode_frame(meta, payload)
+        algorithm = config['tracking']['algorithm']
+        box_mode = config['tracking']['ocsort_box_mode']
+
+        def extract(boxes):
+            return models.extract(frame, boxes)
+
         start = time.perf_counter()
-        det = models.detect(frame)
-        detected = time.perf_counter()
-        result = tracker.step(det, meta['timestamp'],
-                              lambda boxes: models.extract(frame, boxes))
-        end = time.perf_counter()
-        used = set()
-        tracks = []
-        for box, t in result:
-            if t.color_index is None or t.color_index in used:
-                t.color_index = next(i for i in range(len(result))
-                                     if i not in used)
-            used.add(t.color_index)
-            tracks.append(dict(box=box.tolist(), id=t.id,
-                               color=t.color_index,
-                               uncertain=bool(t.uncertain),
-                               occluded=bool(t.occluded),
-                               sampled=t.last_sample == tracker.frame))
+        if algorithm == 'oc_sort':
+            heads, persons = models.detect_dual(
+                frame, tracker.head_confidence, nms_iou=config['detection']['nms_iou'])
+            detected = time.perf_counter()
+            result = tracker.step(heads, persons, frame.shape, extract)
+            end = time.perf_counter()
+            tracks = [dict(t, box=t['box'].tolist(), color=t['color_index'])
+                      for t in result]
+        else:
+            det = models.detect(frame)
+            detected = time.perf_counter()
+            result = tracker.step(det, meta['timestamp'], extract)
+            end = time.perf_counter()
+            tracks = reid_tracks(result, tracker.frame)
         response = dict(type='result', session=session, seq=meta['seq'],
-                        tracks=tracks, model_ms=1000 * (end - start),
+                        algorithm=algorithm, box_mode=box_mode, tracks=tracks,
+                        model_ms=1000 * (end - start),
                         detect_ms=1000 * (detected - start))
         if auto:
             updated = device_info(models)
@@ -103,6 +126,20 @@ def serve(source, output, args):
                 response.update(updated)
                 info = updated
         send(output, response)
+
+
+def reid_tracks(result, frame):
+    used = set()
+    tracks = []
+    for box, t in result:
+        if t.color_index is None or t.color_index in used:
+            t.color_index = next(i for i in range(len(result)) if i not in used)
+        used.add(t.color_index)
+        tracks.append(dict(box=box.tolist(), id=t.id, color=t.color_index,
+                           primary=False, uncertain=bool(t.uncertain),
+                           occluded=bool(t.occluded),
+                           sampled=t.last_sample == frame))
+    return tracks
 
 
 def _windows_streams():
