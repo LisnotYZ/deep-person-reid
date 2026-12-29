@@ -27,15 +27,15 @@ def make_icon(path):
     image.fill(0)
     painter = QPainter(image)
     painter.setRenderHint(QPainter.Antialiasing)
-    painter.setPen(QPen(QColor('#007769'), 1))
-    painter.setBrush(QColor('#007769'))
+    painter.setPen(QPen(QColor('#C96442'), 1))
+    painter.setBrush(QColor('#C96442'))
     painter.drawRoundedRect(4, 4, 120, 120, 26, 26)
-    painter.setPen(QPen(QColor('#d5fff4'), 6))
+    painter.setPen(QPen(QColor('#FAF9F5'), 6))
     for x, dx in ((28, 16), (100, -16)):
         for y, dy in ((28, 16), (100, -16)):
             painter.drawLine(x, y, x + dx, y)
             painter.drawLine(x, y, x, y + dy)
-    painter.setBrush(QColor('#d5fff4'))
+    painter.setBrush(QColor('#FAF9F5'))
     painter.drawEllipse(54, 43, 20, 20)
     painter.drawRoundedRect(46, 73, 36, 12, 6, 6)
     painter.end()
@@ -48,7 +48,8 @@ def check_sources(env):
     subprocess.run(python + ['compileall', '-q', str(HERE), str(TRACKING)],
                    cwd=ROOT, env=env, check=True)
     subprocess.run(python + ['unittest', 'discover', '-s', str(HERE), '-v'],
-                   cwd=ROOT, env=env, check=True)
+                   cwd=ROOT, env=dict(env, QT_QPA_PLATFORM='offscreen'),
+                   check=True)
     subprocess.run(python + ['unittest', '-v', 'test_tracker',
                              'test_inference_ov'],
                    cwd=TRACKING, env=env, check=True)

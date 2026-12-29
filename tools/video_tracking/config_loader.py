@@ -4,10 +4,25 @@ from pathlib import Path
 import yaml
 
 DEFAULT = Path(__file__).with_name('config.yaml')
+LIVE_DEFAULTS = {
+    'detection': {'confidence': .35, 'nms_iou': .45},
+    'tracking': {'max_targets': 5, 'lost_timeout': 5.0},
+    'reid': {'similarity_threshold': .65, 'recovery_threshold': .75,
+             'occlusion_threshold': .40, 'extract_interval': 10},
+}
 
 
 def read_config(path):
     cfg = yaml.safe_load(path.read_text(encoding='utf-8'))
+    return validate_config(cfg)
+
+
+def validate_config(cfg):
+    if not isinstance(cfg, dict):
+        raise ValueError('Tracking config must be a mapping')
+    for section in LIVE_DEFAULTS:
+        if not isinstance(cfg.get(section), dict):
+            raise ValueError(f'{section} must be a mapping')
     # Keep custom configs created before timeout recovery usable.
     cfg['tracking'].setdefault('uncertain_timeout', 2.0)
     cfg['tracking'].setdefault('rebuild_confirm_frames', 5)
@@ -32,10 +47,28 @@ def read_config(path):
                  'rebuild_similarity']
     }.items():
         for key in keys:
-            if not 0 <= cfg[section][key] <= 1:
+            value = cfg[section][key]
+            if type(value) not in (int, float) or not 0 <= value <= 1:
                 raise ValueError(f'{section}.{key} must be in [0, 1]')
-    if cfg['tracking']['lost_timeout'] < 0:
-        raise ValueError('Negative lost_timeout')
+    lost = cfg['tracking']['lost_timeout']
+    if type(lost) not in (int, float) or not 0 <= lost < float('inf'):
+        raise ValueError('tracking.lost_timeout must be finite and >= 0')
     if cfg['detection']['input_size'] % 32:
         raise ValueError('YOLO input_size must be a multiple of 32')
     return cfg
+
+
+def apply_live_config(cfg, patch):
+    """Validate the entire update before mutating model and tracker settings."""
+    if not isinstance(patch, dict):
+        raise ValueError('Live tracking config must be a mapping')
+    candidate = {**cfg, **{section: dict(cfg[section])
+                           for section in LIVE_DEFAULTS}}
+    for section, values in patch.items():
+        if (section not in LIVE_DEFAULTS or not isinstance(values, dict)
+                or values.keys() - LIVE_DEFAULTS[section].keys()):
+            raise ValueError(f'Unsupported live config fields in {section}')
+        candidate[section].update(values)
+    validate_config(candidate)
+    for section, values in patch.items():
+        cfg[section].update(values)

@@ -2,6 +2,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from collections import deque
 from pathlib import Path
@@ -18,6 +19,9 @@ HERE = Path(__file__).resolve().parent
 FROZEN = getattr(sys, 'frozen', False)
 APP_DIR = Path(sys.executable).parent if FROZEN else HERE
 ROOT = HERE.parents[1]
+if not FROZEN:
+    sys.path.insert(0, str(HERE.parent / 'video_tracking'))
+from config_loader import LIVE_DEFAULTS, read_config, validate_config
 
 
 def _resolve_path(value, roots, field, *, directory=False):
@@ -74,7 +78,51 @@ def load_config(path=None):
     else:
         cfg['cache_dir'] = _resolve_path(cache_dir, roots, 'cache_dir',
                                          directory=True)
-    return cfg
+    return dict(cfg, config_path=config_path)
+
+
+def load_tracking_config(cfg):
+    return read_config(Path(cfg['tracking_config']))
+
+
+def _save_yaml(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                                         dir=path.parent, delete=False) as file:
+            temp = Path(file.name)
+            yaml.safe_dump(data, file, sort_keys=False, allow_unicode=True)
+            file.flush()
+            os.fsync(file.fileno())
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def save_configs(cfg, tracking_cfg):
+    tracking_cfg = validate_config({
+        **tracking_cfg, **{key: dict(tracking_cfg[key]) for key in LIVE_DEFAULTS}
+    })
+    original = cfg['config_path']
+    data = yaml.safe_load(original.read_text(encoding='utf-8'))
+    for key in ('device', 'reid_device', 'frame_format', 'jpeg_quality'):
+        if key in cfg:
+            data[key] = cfg[key]
+    config_path = original
+    tracking_path = Path(cfg['tracking_config'])
+    if FROZEN:
+        internal = APP_DIR / '_internal'
+        if config_path.is_relative_to(internal):
+            config_path = APP_DIR / 'config.yaml'
+        if tracking_path.is_relative_to(internal):
+            relative = tracking_path.relative_to(internal)
+            tracking_path = APP_DIR / relative
+            data['tracking_config'] = relative.as_posix()
+    _save_yaml(tracking_path, tracking_cfg)
+    _save_yaml(config_path, data)
+    cfg.update(config_path=config_path, tracking_config=tracking_path)
 
 
 def connect(cfg):
@@ -150,9 +198,12 @@ class Link(QObject):
 
     def __init__(self, config):
         super().__init__()
-        self.cfg = config
+        self.cfg = dict(config)
         self.frames = Frames()
         self.lock = threading.Condition()
+        self.pending_config = {}
+        self.frame_options = {key: config[key]
+                              for key in ('frame_format', 'jpeg_quality')}
         self.stopped = False
         self.worker_ready = False
         self.output = None
@@ -167,6 +218,17 @@ class Link(QObject):
                 return
             self.frames.offer(image, now)
             self.lock.notify()
+
+    def update_tracking_config(self, tracking_cfg):
+        with self.lock:
+            for section, values in tracking_cfg.items():
+                self.pending_config.setdefault(section, {}).update(values)
+            self.lock.notify_all()
+
+    def update_frame_options(self, frame_format, jpeg_quality):
+        with self.lock:
+            self.frame_options = dict(frame_format=frame_format,
+                                      jpeg_quality=jpeg_quality)
 
     def reset(self):
         with self.lock:
@@ -200,16 +262,24 @@ class Link(QObject):
                 with self.lock:
                     self.lock.wait_for(
                         lambda: self.stopped
-                        or (self.worker_ready and self.frames.available()))
+                        or (self.worker_ready and
+                            (self.pending_config or self.frames.available())))
+                    image = None
                     if self.stopped:
-                        meta, image = dict(type='stop'), None
+                        meta = dict(type='stop')
+                    elif self.pending_config:
+                        meta = dict(type='config', tracking=self.pending_config)
+                        self.pending_config = {}
                     else:
                         meta, image = self.frames.take()
-                if image is None:
+                        options = self.frame_options
+                if image is not None:
+                    image_meta, payload = encode(image, options)
+                    send(self.process.stdin, {**meta, **image_meta}, payload)
+                else:
                     send(self.process.stdin, meta)
-                    return
-                image_meta, payload = encode(image, self.cfg)
-                send(self.process.stdin, {**meta, **image_meta}, payload)
+                    if meta['type'] == 'stop':
+                        return
         except Exception as exc:
             self.errors.append(str(exc))
             self.terminate()

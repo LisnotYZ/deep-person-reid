@@ -3,112 +3,482 @@ import sys
 import time
 from collections import deque
 
-from PySide6.QtCore import QTimer, Slot
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt, QTimer, Slot
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QMediaDevices
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QHBoxLayout,
-                               QLabel, QMessageBox, QPushButton, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
+    QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea,
+    QSizePolicy, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+)
 
 from camera import Camera, devices, formats
 from canvas import Canvas
-from transport import Link, load_config
+from transport import (LIVE_DEFAULTS, Link, load_config, load_tracking_config,
+                       save_configs)
 
 STYLE = """
-QWidget {background:#f1f5f9; color:#172c44; font-size:14px}
-QLabel#title {font-size:19px; font-weight:700}
-QLabel#state {font-weight:600; color:#006f63}
-QLabel#stats {font-size:14px; font-weight:600; color:#244663}
-QComboBox,QPushButton {background:white; border:1px solid #c5d1dd;
-    border-radius:5px; padding:7px 12px; min-height:19px}
-QComboBox {padding-right:22px}
-QPushButton:hover,QComboBox:hover {border-color:#138073}
-QPushButton#start {background:#007769; color:white; border-color:#007769}
-QPushButton#start:hover {background:#006157}
-QPushButton:disabled,QPushButton#start:disabled,QComboBox:disabled {
-    color:#8596aa; background:#e6edf3; border-color:#d1dce6}
-QCheckBox {spacing:7px}
-QToolTip {background:white;color:#172c44;border:1px solid #c5d1dd}
+QWidget {color:#1F1E1C; font-size:13px}
+QWidget#viewer {background:#FAF9F5}
+QWidget#sidebar, QScrollArea {background:#F4F2EA; border:0; border-radius:14px}
+QScrollArea > QWidget > QWidget {background:#F4F2EA}
+QFrame#card {background:#FFFFFF; border:1px solid #E6E2D8; border-radius:14px}
+QLabel#title {font-size:21px; font-weight:700}
+QLabel#subtitle, QLabel#field {color:#6B6860; font-size:12px}
+QLabel#heading {font-size:14px; font-weight:700}
+QLabel#hint {color:#8C887E; font-size:12px}
+QLabel#chip, QLabel#state {background:#EFECE3; color:#67635A;
+    border-radius:9px; padding:4px 8px; font-size:11px}
+QLabel#state[tone="loading"], QFrame#notice {background:#FAF0DF;
+    color:#9A5F14; border-radius:9px}
+QFrame#notice QLabel {color:#9A5F14; font-size:11px}
+QLabel#state[tone="ready"] {background:#E8F3EC; color:#276B4B}
+QLabel#state[tone="error"] {background:#FBEAE8; color:#A6362E}
+QComboBox, QSpinBox, QDoubleSpinBox, QPushButton {
+    background:#FFFFFF; border:1px solid #E6E2D8; border-radius:7px;
+    padding:4px 8px; min-height:19px}
+QComboBox {padding-right:20px}
+QComboBox::drop-down {border:0; width:20px}
+QPushButton:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
+    border-color:#D5D0C3; background:#FAF9F5}
+QPushButton:checked {background:#FAEEE8; color:#934327; border-color:#E9C7BB}
+QPushButton#primary {background:#C96442; color:white; border-color:#C96442;
+    font-weight:700}
+QPushButton#primary:hover {background:#B85636}
+QPushButton#primary:pressed {background:#A34A2C}
+QPushButton#stop {background:#FBEAE8; color:#A6362E; border-color:#EBC3BE;
+    font-weight:700}
+QPushButton#stop:hover {background:#F7DCD8}
+QPushButton:disabled, QPushButton#primary:disabled, QComboBox:disabled {
+    color:#8C887E; background:#F4F2EA; border-color:#E6E2D8}
+QPushButton#segment {font-size:11px; padding:3px 5px}
+QCheckBox {spacing:5px; font-size:11px; color:#6B6860}
+QSlider::groove:horizontal {height:4px; background:#E6E2D8; border-radius:2px}
+QSlider::sub-page:horizontal {background:#D99680; border-radius:2px}
+QSlider::handle:horizontal {width:12px; margin:-4px 0;
+    border-radius:6px; background:#C96442}
+QSlider::handle:horizontal:disabled {background:#D5D0C3}
+QScrollBar:vertical {background:#F4F2EA; border:0; width:8px}
+QScrollBar::handle:vertical {background:#D5D0C3; border-radius:3px;
+    min-height:24px; margin:1px}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {background:none}
+QToolTip {background:#FFFFFF; color:#1F1E1C; border:1px solid #E6E2D8}
 """
+
+THRESHOLDS = (
+    ('detection', 'confidence', '检测置信度', 5, 95),
+    ('detection', 'nms_iou', 'NMS IoU', 10, 90),
+    ('reid', 'similarity_threshold', 'ReID 相似度阈值', 30, 95),
+    ('reid', 'recovery_threshold', '离场找回阈值', 40, 98),
+    ('reid', 'occlusion_threshold', '遮挡暂停阈值', 10, 90),
+)
+OPTION_DEFAULTS = dict(device='CPU', reid_device='CPU', frame_format='raw',
+                       jpeg_quality=90)
+
+
+def row(*widgets, spacing=7):
+    layout = QHBoxLayout()
+    layout.setSpacing(spacing)
+    for widget in widgets:
+        if widget is None:
+            layout.addStretch()
+        else:
+            layout.addWidget(widget)
+    return layout
+
+
+def label(text, style):
+    widget = QLabel(text)
+    widget.setObjectName(style)
+    return widget
+
+
+def card():
+    frame = QFrame()
+    frame.setObjectName('card')
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(12, 12, 12, 12)
+    layout.setSpacing(7)
+    return frame, layout
+
+
+def brand_icon():
+    pix = QPixmap(34, 34)
+    pix.fill(Qt.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor('#C96442'))
+    p.drawRoundedRect(0, 0, 34, 34, 8, 8)
+    pen = QPen(QColor('#FAF9F5'), 1.5)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    for x, dx in ((8, 4), (26, -4)):
+        for y, dy in ((8, 4), (26, -4)):
+            p.drawLine(x, y, x + dx, y)
+            p.drawLine(x, y, x, y + dy)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor('#FAF9F5'))
+    p.drawEllipse(15, 11, 5, 5)
+    p.drawRoundedRect(12, 19, 10, 4, 2, 2)
+    p.end()
+    mark = QLabel()
+    mark.setPixmap(pix)
+    return mark
+
+
+def segments(parent, choices, callback):
+    group = QButtonGroup(parent)
+    buttons = {}
+    layout = QHBoxLayout()
+    layout.setSpacing(4)
+    for value, text in choices:
+        button = QPushButton(text)
+        button.setObjectName('segment')
+        button.setCheckable(True)
+        button.clicked.connect(lambda checked, key=value: callback(key))
+        group.addButton(button)
+        buttons[value] = button
+        layout.addWidget(button, 1)
+    return layout, buttons
 
 
 class Viewer(QWidget):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        self.tracking = load_tracking_config(cfg)
+        self.setObjectName('viewer')
         self.setWindowTitle('ReID Viewer  ·  实时行人跟踪')
-        self.resize(1200, 830)
-        self.setMinimumWidth(960)
+        self.resize(1260, 780)
+        self.setMinimumSize(960, 620)
         self.setStyleSheet(STYLE)
         self.camera = self.link = None
+        self.worker_options = None
+        self.restarting = None
         self.online = False
         self.retries = 0
         self.retired = []
-        self.layout_main = QVBoxLayout(self)
-        self.layout_main.setContentsMargins(18, 14, 18, 14)
-        self.layout_main.setSpacing(12)
-        title = QLabel('ReID   /   实时行人跟踪')
-        title.setObjectName('title')
-        self.state = QLabel('●  待机')
-        self.state.setObjectName('state')
-        self.device_info = QLabel('本地 OpenVINO · ' + cfg['device'])
-        self.row(title, None, self.device_info, self.state)
-        self.sources = QComboBox()
-        self.sources.setMinimumWidth(220)
-        self.sources.setSizeAdjustPolicy(
-            QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.modes = QComboBox()
-        self.modes.setMinimumWidth(276)
-        self.refresh_btn = QPushButton('刷新设备')
-        self.start_btn = QPushButton('开始运行')
-        self.start_btn.setObjectName('start')
-        self.stop_btn = QPushButton('停止')
-        self.reset_btn = QPushButton('重置 ID')
-        self.row(self.sources, self.modes, self.refresh_btn, None,
-                 self.start_btn, self.stop_btn, self.reset_btn)
-        self.canvas = Canvas()
-        self.layout_main.addWidget(self.canvas, 1)
-        self.size_label = QLabel('尚未采集')
-        self.occ = QCheckBox('显示遮挡 OCC')
-        self.reid = QCheckBox('显示特征提取 ReID')
-        frame_format = ('原始 BGR' if cfg['frame_format'] == 'raw'
-                        else f"JPEG  {cfg['jpeg_quality']}")
-        self.row(self.size_label, QLabel(frame_format), None, self.occ,
-                 self.reid)
-        self.stats = QLabel()
-        self.stats.setWordWrap(True)
-        self.stats.setObjectName('stats')
-        self.layout_main.addWidget(self.stats)
-        self.sources.currentIndexChanged.connect(self.update_modes)
-        self.refresh_btn.clicked.connect(self.refresh)
-        self.start_btn.clicked.connect(self.start)
-        self.stop_btn.clicked.connect(self.stop)
-        self.reset_btn.clicked.connect(self.reset)
-        self.occ.toggled.connect(self.options)
-        self.reid.toggled.connect(self.options)
+
+        self.retry = QTimer(self, singleShot=True)
+        self.retry.timeout.connect(self.start_worker)
+        self.debounce = QTimer(self, singleShot=True, interval=100)
+        self.debounce.timeout.connect(self.push_thresholds)
+        self.save_timer = QTimer(self, singleShot=True, interval=2000)
+        self.save_timer.timeout.connect(self.clear_save_feedback)
+
+        main = QHBoxLayout(self)
+        main.setContentsMargins(16, 14, 16, 14)
+        main.setSpacing(12)
+        main.addLayout(self.make_stage(), 1)
+        self.sidebar = self.make_sidebar()
+        main.addWidget(self.sidebar)
+
         self.canvas.displayed.connect(self.painted)
         self.media = QMediaDevices(self)
         self.media.videoInputsChanged.connect(self.hotplug)
-        self.retry = QTimer(self)
-        self.retry.setSingleShot(True)
-        self.retry.timeout.connect(self.start_worker)
-        self.timer = QTimer(self)
+        self.timer = QTimer(self, interval=1000)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(1000)
+        self.timer.start()
         self.refresh()
         self.clear_stats()
+        self.set_state('待机')
 
-    def row(self, *items):
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        for item in items:
-            if item is None:
-                row.addStretch()
+    def make_stage(self):
+        stage = QVBoxLayout()
+        stage.setSpacing(10)
+        self.state = label('', 'state')
+        self.device_info = label('', 'chip')
+        self.show_device(self.cfg['device'])
+        self.collapse = QPushButton('收起面板')
+        self.collapse.clicked.connect(self.toggle_sidebar)
+        stage.addLayout(row(brand_icon(), label('ReID Viewer', 'title'),
+                            label('实时行人跟踪', 'subtitle'), None,
+                            self.device_info, self.state, self.collapse))
+        frame, layout = card()
+        self.canvas = Canvas()
+        layout.addWidget(self.canvas, 1)
+        self.size_label = label('尚未采集', 'chip')
+        self.format_label = label('', 'chip')
+        self.hud = QCheckBox('显示指标 HUD')
+        self.hud.setChecked(True)
+        self.occ = QCheckBox('显示遮挡 OCC')
+        self.reid = QCheckBox('显示特征 ReID')
+        for option in (self.hud, self.occ, self.reid):
+            option.toggled.connect(self.options)
+        layout.addLayout(row(self.size_label, self.format_label, None,
+                             self.hud, self.occ, self.reid))
+        stage.addWidget(frame, 1)
+        return stage
+
+    def make_sidebar(self):
+        area = QScrollArea()
+        area.setFixedWidth(308)
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        panel = QWidget()
+        panel.setObjectName('sidebar')
+        area.setWidget(panel)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(9)
+        layout.addWidget(self.make_capture_card())
+        layout.addWidget(self.make_parameter_card())
+        self.save_feedback = label('', 'hint')
+        self.save_feedback.setWordWrap(True)
+        self.save_feedback.hide()
+        layout.addWidget(self.save_feedback)
+        self.defaults_btn = QPushButton('恢复默认')
+        self.defaults_btn.clicked.connect(self.restore_defaults)
+        self.save_btn = QPushButton('保存配置')
+        self.save_btn.clicked.connect(self.save)
+        layout.addLayout(row(self.defaults_btn, None, self.save_btn))
+        layout.addStretch()
+        return area
+
+    def make_capture_card(self):
+        frame, layout = card()
+        layout.addWidget(label('采集与控制', 'heading'))
+        self.sources = QComboBox()
+        self.modes = QComboBox()
+        for combo in (self.sources, self.modes):
+            combo.setSizeAdjustPolicy(
+                QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.currentTextChanged.connect(combo.setToolTip)
+        self.refresh_btn = QPushButton('↻')
+        self.refresh_btn.setFixedWidth(30)
+        self.refresh_btn.setToolTip('刷新摄像头')
+        self.refresh_btn.setAccessibleName('刷新摄像头')
+        source_row = row(self.sources, self.refresh_btn)
+        source_row.setStretch(0, 1)
+        layout.addWidget(label('摄像头', 'field'))
+        layout.addLayout(source_row)
+        layout.addWidget(label('分辨率 / 帧率', 'field'))
+        layout.addWidget(self.modes)
+        self.run_btn = QPushButton()
+        self.reset_btn = QPushButton('重置 ID')
+        actions = row(self.run_btn, self.reset_btn)
+        actions.setStretch(0, 1)
+        layout.addLayout(actions)
+        self.sources.currentIndexChanged.connect(self.update_modes)
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.run_btn.clicked.connect(self.toggle_run)
+        self.reset_btn.clicked.connect(self.reset)
+        return frame
+
+    def make_parameter_card(self):
+        frame, layout = card()
+        self.effect = label('实时生效', 'chip')
+        layout.addLayout(row(label('推理参数配置', 'heading'), None, self.effect))
+        tabs, self.tab_buttons = segments(
+            frame, ((0, '检测与 ReID 阈值'), (1, '设备与传输')), self.select_page)
+        layout.addLayout(tabs)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self.make_threshold_page())
+        self.pages.addWidget(self.make_device_page())
+        layout.addWidget(self.pages)
+        self.restart_notice = QFrame()
+        self.restart_notice.setObjectName('notice')
+        self.restart_btn = QPushButton('立即重启')
+        self.restart_btn.clicked.connect(self.restart_worker)
+        notice = row(QLabel('设备变更需重启推理生效'), self.restart_btn, spacing=5)
+        notice.setContentsMargins(6, 5, 6, 5)
+        self.restart_notice.setLayout(notice)
+        layout.addWidget(self.restart_notice)
+        self.restart_notice.hide()
+        self.select_page(0)
+        self.sync_options()
+        return frame
+
+    def make_threshold_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 2, 0, 0)
+        layout.setSpacing(5)
+        self.threshold_controls = {}
+        self.threshold_labels = {}
+        for section, key, text, low, high in THRESHOLDS:
+            value = label('', 'field')
+            slider = QSlider(Qt.Horizontal)
+            slider.setFixedHeight(15)
+            slider.setAccessibleName(text)
+            slider.setRange(low, high)
+            slider.setSingleStep(1)
+            slider.setPageStep(5)
+            self.threshold_controls[section, key] = slider
+            self.threshold_labels[section, key] = value
+            layout.addLayout(row(label(text, 'field'), None, value))
+            layout.addWidget(slider)
+            slider.valueChanged.connect(
+                lambda n, s=section, k=key: self.set_threshold(s, k, n / 100))
+        for section, key, text, control, maximum, suffix in (
+            ('tracking', 'max_targets', '最多跟踪人数', QSpinBox(), 20, ' 人'),
+            ('reid', 'extract_interval', '特征采样间隔', QSpinBox(), 60, ' 帧'),
+            ('tracking', 'lost_timeout', '离场保留时长', QDoubleSpinBox(), 30, ' s'),
+        ):
+            if isinstance(control, QDoubleSpinBox):
+                control.setDecimals(1)
+                control.setSingleStep(.1)
+                control.setRange(0, maximum)
             else:
-                row.addWidget(item)
-        self.layout_main.addLayout(row)
+                control.setRange(1, maximum)
+            control.setSuffix(suffix)
+            control.setAccessibleName(text)
+            layout.addLayout(row(label(text, 'field'), None, control))
+            self.threshold_controls[section, key] = control
+            control.valueChanged.connect(
+                lambda n, s=section, k=key: self.set_threshold(s, k, n))
+        self.sync_thresholds()
+        return page
+
+    def make_device_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 2, 0, 0)
+        layout.setSpacing(7)
+        self.option_buttons = {}
+        for key, title, choices in (
+            ('device', '检测推理设备', tuple((s, s) for s in ('CPU', 'GPU', 'AUTO'))),
+            ('reid_device', 'ReID 特征设备', (('CPU', 'CPU'), ('GPU', 'GPU'))),
+            ('frame_format', '本机帧传递格式', (('raw', '原始 BGR'), ('jpeg', 'JPEG'))),
+        ):
+            layout.addWidget(label(title, 'field'))
+            group, buttons = segments(
+                page, choices, lambda value, name=key: self.set_option(name, value))
+            self.option_buttons[key] = buttons
+            layout.addLayout(group)
+        self.quality_label = label('', 'field')
+        self.quality = QSlider(Qt.Horizontal)
+        self.quality.setAccessibleName('JPEG 质量')
+        self.quality.setRange(50, 100)
+        self.quality.valueChanged.connect(
+            lambda value: self.set_option('jpeg_quality', value))
+        layout.addLayout(row(label('JPEG 质量', 'field'), None, self.quality_label))
+        layout.addWidget(self.quality)
+        layout.addStretch()
+        return page
+
+    def sync_thresholds(self):
+        for (section, key), control in self.threshold_controls.items():
+            value = self.tracking[section][key]
+            display = self.threshold_labels.get((section, key))
+            control.blockSignals(True)
+            control.setValue(round(value * 100) if display else value)
+            control.blockSignals(False)
+            if display:
+                display.setText(f'{value:.2f}')
+            control.setToolTip(str(value) if (
+                (round(value * 100) if display else value) != control.value()
+            ) else '')
+
+    def set_threshold(self, section, key, value):
+        self.tracking[section][key] = value
+        display = self.threshold_labels.get((section, key))
+        if display:
+            display.setText(f'{value:.2f}')
+        self.threshold_controls[section, key].setToolTip('')
+        self.debounce.start()
+
+    def push_thresholds(self):
+        if self.link:
+            self.link.update_tracking_config({
+                section: {key: self.tracking[section][key] for key in keys}
+                for section, keys in LIVE_DEFAULTS.items()
+            })
+
+    def device_options(self):
+        return self.cfg['device'], self.cfg.get('reid_device', 'CPU')
+
+    def sync_options(self):
+        for key, buttons in self.option_buttons.items():
+            current = self.cfg.get(key, OPTION_DEFAULTS[key])
+            group = next(iter(buttons.values())).group()
+            group.setExclusive(False)
+            for value, button in buttons.items():
+                button.setChecked(value == current)
+                button.setToolTip(f'当前配置：{current}' if current not in buttons
+                                  else '')
+            group.setExclusive(True)
+        quality = self.cfg['jpeg_quality']
+        self.quality.blockSignals(True)
+        self.quality.setValue(quality)
+        self.quality.blockSignals(False)
+        jpeg = self.cfg['frame_format'] == 'jpeg'
+        self.quality.setEnabled(jpeg)
+        self.quality_label.setText(str(quality))
+        self.format_label.setText(f'JPEG {quality}' if jpeg else '原始 BGR')
+        self.restart_notice.setVisible(self.camera is not None
+                                       and self.worker_options is not None
+                                       and self.device_options() != self.worker_options)
+
+    def set_option(self, key, value):
+        self.cfg[key] = value
+        self.sync_options()
+        if self.link and key in ('frame_format', 'jpeg_quality'):
+            self.link.update_frame_options(self.cfg['frame_format'],
+                                           self.cfg['jpeg_quality'])
+        if not self.camera:
+            self.show_device(self.cfg['device'])
+
+    def select_page(self, index):
+        self.tab_buttons[index].setChecked(True)
+        for page in range(self.pages.count()):
+            vertical = QSizePolicy.Preferred if page == index else QSizePolicy.Ignored
+            self.pages.widget(page).setSizePolicy(QSizePolicy.Preferred, vertical)
+        self.pages.setCurrentIndex(index)
+        self.effect.setText('实时生效' if index == 0 else '重启生效')
+        self.effect.setToolTip('阈值和帧传递设置运行中生效，设备变更需重启')
+
+    def toggle_sidebar(self):
+        visible = self.sidebar.isHidden()
+        self.sidebar.setVisible(visible)
+        self.collapse.setText('收起面板' if visible else '展开面板')
+
+    def restore_defaults(self):
+        self.cfg.update(OPTION_DEFAULTS)
+        for section, defaults in LIVE_DEFAULTS.items():
+            self.tracking[section].update(defaults)
+        self.sync_thresholds()
+        self.set_option('frame_format', self.cfg['frame_format'])
+        self.debounce.start()
+
+    def clear_save_feedback(self):
+        self.save_feedback.hide()
+        self.save_btn.setText('保存配置')
+
+    def save(self):
+        self.save_timer.stop()
+        try:
+            save_configs(self.cfg, self.tracking)
+        except (OSError, ValueError) as exc:
+            self.save_feedback.setText(f'保存失败：{exc}')
+            self.save_feedback.show()
+            return
+        self.save_feedback.hide()
+        self.save_btn.setText('已保存')
+        self.save_timer.start()
+
+    def set_state(self, text, tone='idle'):
+        self.state.setText(f'●  {text}')
+        self.state.setProperty('tone', tone)
+        self.state.style().unpolish(self.state)
+        self.state.style().polish(self.state)
+
+    def show_device(self, device):
+        parts = device.split(' · ')
+        text = f'{parts[0]} · {parts[-1]}' if len(parts) >= 3 else f'OpenVINO · {device}'
+        self.device_info.setText(text)
+        self.device_info.setToolTip(f'本地 OpenVINO · {device}')
+
+    def toggle_run(self):
+        if self.camera:
+            self.stop()
+        else:
+            self.start()
 
     def options(self):
+        self.canvas.show_hud = self.hud.isChecked()
         self.canvas.occ = self.occ.isChecked()
         self.canvas.reid = self.reid.isChecked()
         self.canvas.update()
@@ -117,8 +487,11 @@ class Viewer(QWidget):
         busy = bool(self.camera)
         for w in (self.sources, self.modes, self.refresh_btn):
             w.setEnabled(not busy)
-        self.start_btn.setEnabled(not busy and self.sources.count() > 0)
-        self.stop_btn.setEnabled(busy)
+        self.run_btn.setText('停止运行' if busy else '开始运行')
+        self.run_btn.setObjectName('stop' if busy else 'primary')
+        self.run_btn.style().unpolish(self.run_btn)
+        self.run_btn.style().polish(self.run_btn)
+        self.run_btn.setEnabled(busy or self.sources.count() > 0)
         self.reset_btn.setEnabled(self.online)
 
     def refresh(self):
@@ -133,8 +506,9 @@ class Viewer(QWidget):
         self.sources.blockSignals(False)
         self.update_modes()
         self.controls()
-        self.canvas.clear('选择摄像头后，点击「开始运行」' if self.inputs else
-                          '未检测到摄像头，请连接摄像头并刷新设备')
+        self.canvas.clear(
+            '准备采集\n选择摄像头后，点击「开始运行」' if self.inputs else
+            '未检测到摄像头\n连接摄像头后，点击「↻」刷新设备')
 
     def update_modes(self):
         previous = self.modes.currentText()
@@ -150,7 +524,8 @@ class Viewer(QWidget):
         if self.camera and self.camera.device_id not in devices():
             self.stop()
             self.refresh()
-            self.canvas.clear('摄像头已断开，请重新选择设备')
+            self.set_state('摄像头断开', 'error')
+            self.canvas.clear('摄像头已断开\n请重新选择设备')
         elif not self.camera:
             self.refresh()
 
@@ -161,8 +536,8 @@ class Viewer(QWidget):
         self.interval = time.perf_counter()
         self.latencies = deque(maxlen=30)
         self.models = deque(maxlen=30)
-        self.stats.setText('驱动  —    /    采集  —    /    推理  —    /    显示  —'
-                           '        跟踪  —        模型耗时  —        总延迟  —')
+        self.detect_times = deque(maxlen=30)
+        self.canvas.set_metrics(None)
 
     def start(self):
         device = devices().get(self.sources.currentData())
@@ -180,24 +555,46 @@ class Viewer(QWidget):
             self.start_worker()
 
     def start_worker(self):
+        if not self.camera:
+            return
+        if self.restarting and self.restarting.thread.is_alive():
+            self.retry.start(60)
+            return
+        self.restarting = None
         self.clear_stats()
         self.connect_time = time.perf_counter()
-        self.state.setText('●  加载模型')
-        self.device_info.setText('本地 OpenVINO · ' + self.cfg['device'])
-        self.canvas.clear('正在启动本地 OpenVINO 并预热跟踪模型…')
+        self.set_state('加载模型', 'loading')
+        self.show_device(self.cfg['device'])
+        self.canvas.clear('正在加载推理模型\n本地 OpenVINO 预热完成后开始跟踪')
         self.link = Link(self.cfg)
+        self.worker_options = self.device_options()
+        self.push_thresholds()
+        self.sync_options()
         self.link.ready.connect(self.connected)
         self.link.device_changed.connect(self.update_device)
         self.link.failed.connect(self.disconnected)
         self.link.received.connect(self.result)
         self.link.thread.start()
 
+    def restart_worker(self):
+        if not self.camera:
+            return
+        self.retry.stop()
+        self.restarting = self.link
+        self.retire()
+        self.retries = 0
+        self.worker_options = None
+        self.sync_options()
+        self.set_state('重启推理', 'loading')
+        self.canvas.clear('正在重启推理\n摄像头保持采集')
+        self.start_worker()
+
     @Slot(str)
     def connected(self, device):
         if not self.link or self.sender() is not self.link:
             return
         self.update_device(device)
-        self.state.setText('●  推理就绪')
+        self.set_state('推理就绪', 'ready')
         self.online = True
         self.clear_stats()
         self.last_result = time.perf_counter()
@@ -207,7 +604,7 @@ class Viewer(QWidget):
     @Slot(str)
     def update_device(self, device):
         if self.link and self.sender() is self.link:
-            self.device_info.setText('本地 OpenVINO · ' + device)
+            self.show_device(device)
 
     def retire(self):
         if self.link:
@@ -228,24 +625,26 @@ class Viewer(QWidget):
         self.retries += 1
         if self.retries > 3:
             self.stop()
-            self.state.setText('●  推理启动失败')
-            self.canvas.clear('请检查模型文件、缓存目录和推理设备\n' + message)
+            self.set_state('推理启动失败', 'error')
+            self.canvas.clear('推理启动失败\n请检查模型文件、缓存目录和设备。'
+                              + message)
         else:
-            self.state.setText(f'●  重启 {self.retries} / 3')
-            self.canvas.clear('本地推理中断，即将重启…\n' + message)
+            self.set_state(f'重启 {self.retries} / 3', 'loading')
+            self.canvas.clear('本地推理中断，即将重启\n' + message)
             self.retry.start(2000 * self.retries)
 
     def camera_failed(self, message):
         if self.sender() is self.camera:
             self.stop()
-            self.canvas.clear('摄像头无法采集，请检查占用及权限\n' + message)
+            self.set_state('采集异常', 'error')
+            self.canvas.clear('摄像头无法采集\n请检查占用及权限。' + message)
 
     def capture(self, image, now):
         if self.sender() is not self.camera:
             return
         self.last_capture = now
         if not self.captured:
-            self.size_label.setText(f'实际输入  {image.width()} × {image.height()}')
+            self.size_label.setText(f'输入 {image.width()} × {image.height()}')
         self.captured += 1
         if self.online:
             self.link.offer(image, now)
@@ -260,6 +659,7 @@ class Viewer(QWidget):
             self.last_result = time.perf_counter()
             self.tracks = len(item[2]['tracks'])
             self.models.append(item[2]['model_ms'])
+            self.detect_times.append(item[2]['detect_ms'])
             self.canvas.present(item)
 
     def painted(self, delay):
@@ -278,7 +678,8 @@ class Viewer(QWidget):
             return
         if now - self.last_capture > 6:
             self.stop()
-            self.canvas.clear('摄像头没有输出，请检查占用或尝试其他格式')
+            self.set_state('采集超时', 'error')
+            self.canvas.clear('摄像头没有输出\n请检查占用或尝试其他格式')
             return
         if not self.online:
             if self.link and now - self.connect_time > 60:
@@ -291,30 +692,34 @@ class Viewer(QWidget):
             self.canvas.clear('等待推理结果…')
         counts = (self.captured, self.link.completed, self.shown)
         dt = now - self.interval
-        a, b, c = [(x - y) / dt for x, y in zip(counts, self.baseline)]
+        capture, infer, displayed = [(x - y) / dt
+                                     for x, y in zip(counts, self.baseline)]
         driver = (self.camera.delivered - self.raw) / dt
         self.raw = self.camera.delivered
         self.interval, self.baseline = now, counts
-        model = sum(self.models) / max(1, len(self.models))
-        delay = sum(self.latencies) / max(1, len(self.latencies))
-        drops = self.link.frames.dropped
-        self.stats.setText(f'驱动  {driver:.1f}    /    采集  {a:.1f}    /    '
-                           f'推理  {b:.1f}    /    '
-                           f'显示  {c:.1f}  FPS      跟踪  {self.tracks} 人'
-                           f'      模型耗时  {model:.1f} ms      '
-                           f'总延迟  {delay:.0f} ms      送推前丢帧  {drops}')
+        self.canvas.set_metrics(dict(
+            drv=driver, cap=capture, infer=infer, show=displayed,
+            tracks=self.tracks, max_targets=self.tracking['tracking']['max_targets'],
+            model=sum(self.models) / max(1, len(self.models)),
+            detect=sum(self.detect_times) / max(1, len(self.detect_times)),
+            delay=sum(self.latencies) / max(1, len(self.latencies)),
+            drops=self.link.frames.dropped))
 
     def stop(self):
         self.retry.stop()
+        self.debounce.stop()
+        self.restarting = None
+        self.worker_options = None
         if self.camera:
             camera, self.camera = self.camera, None
             camera.close()
         self.retire()
         self.clear_stats()
         self.size_label.setText('尚未采集')
-        self.device_info.setText('本地 OpenVINO · ' + self.cfg['device'])
-        self.state.setText('●  待机')
-        self.canvas.clear('已停止，点击「开始运行」再次启动')
+        self.sync_options()
+        self.show_device(self.cfg['device'])
+        self.set_state('待机')
+        self.canvas.clear('采集已停止\n点击「开始运行」再次启动')
         if set(devices()) != set(self.inputs):
             self.refresh()
 

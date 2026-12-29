@@ -41,7 +41,7 @@ def serve(source, output, args):
     if not getattr(sys, 'frozen', False):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]
                                / 'video_tracking'))
-    from config_loader import read_config
+    from config_loader import apply_live_config, read_config
     from inference_ov import OpenVINOModels
     from tracker import Tracker
 
@@ -67,6 +67,9 @@ def serve(source, output, args):
         meta, payload = receive(source)
         if meta['type'] == 'stop':
             return
+        if meta['type'] == 'config':
+            apply_live_config(config, meta.get('tracking'))
+            continue
         if meta['type'] != 'frame':
             raise ValueError('未知的推理请求')
         if session != meta['session']:
